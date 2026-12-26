@@ -3535,8 +3535,9 @@ pub struct Gles {
     /// how much smaller hardware AA draws a buffer (sx, sy), by its (addr,
     /// width, height).
     aa_div: rustc_hash::FxHashMap<(u32, u32, u32), (u32, u32)>,
-    /// surfaces that must stay at uniform (quarters, quarters) scale.
-    aa_forbidden: rustc_hash::FxHashSet<(u32, u32, u32)>,
+    /// surfaces temporarily kept at uniform (quarters, quarters) scale, with remaining
+    /// consecutive AA-downscale transfers required before re-admitting.
+    aa_forbidden: rustc_hash::FxHashMap<(u32, u32, u32), u32>,
 }
 
 impl Gles {
@@ -4240,7 +4241,7 @@ impl Gles {
     }
 
     fn desired_quarters(&self, addr: u32, width: u32, height: u32, tiled: bool) -> (u32, u32) {
-        if !tiled || self.aa_forbidden.contains(&(addr, width, height)) {
+        if !tiled || self.aa_forbidden.contains_key(&(addr, width, height)) {
             return (self.quarters, self.quarters);
         }
         match self.aa_div.get(&(addr, width, height)) {
@@ -4353,8 +4354,11 @@ impl Gles {
     fn ensure_uniform_surface(&mut self, index: usize, forbid: bool) -> Result<(), String> {
         if forbid {
             let key = (self.surfaces[index].addr, self.surfaces[index].width, self.surfaces[index].height);
-            self.aa_forbidden.insert(key);
-            self.aa_div.remove(&key);
+            let prev = self.aa_forbidden.insert(key, 16);
+            let had_div = self.aa_div.remove(&key);
+            if prev.is_none() && had_div.is_some() {
+                log::info!("aa_forbid: {:X} {}x{} (had_div={:?}, cooldown=16)", key.0, key.1, key.2, had_div);
+            }
         }
         self.resize_surface(index, (self.quarters, self.quarters))
     }
@@ -4374,7 +4378,7 @@ impl Gles {
                 framebuffers.push(framebuffer);
             }
             s.version = next_version();
-            let to_q = if s.tiled && !self.aa_forbidden.contains(&(s.addr, s.width, s.height)) {
+            let to_q = if s.tiled && !self.aa_forbidden.contains_key(&(s.addr, s.width, s.height)) {
                 self.aa_div.get(&(s.addr, s.width, s.height)).map_or((quarters, quarters), |&(dx, dy)| aa_effective_quarters(quarters, dx, dy, cap_on))
             } else {
                 (quarters, quarters)
@@ -5372,11 +5376,19 @@ impl Gles {
             && input_size.1 % 8 == 0
         {
             let key = (addr, input_size.0, input_size.1);
-            if !self.aa_forbidden.contains(&key) {
+            if let Some(rem) = self.aa_forbidden.get_mut(&key) {
+                if *rem > 1 {
+                    *rem -= 1;
+                } else {
+                    self.aa_forbidden.remove(&key);
+                    log::info!("aa_readmit: {:X} {}x{} scale={:?}", key.0, key.1, key.2, t.scale);
+                }
+            }
+            if !self.aa_forbidden.contains_key(&key) {
                 match self.aa_div.get(&key).copied() {
                     Some(prev) if prev != t.scale => {
                         self.aa_div.remove(&key);
-                        self.aa_forbidden.insert(key);
+                        self.aa_forbidden.insert(key, 16);
                         self.ensure_uniform_surface(source, true)?;
                         src_q = (self.quarters, self.quarters);
                     }
@@ -8427,6 +8439,9 @@ impl Gles {
                     if (sec_mask & 1) != 0 && ((sp0_mask | sp1_mask) & 1) == 0 {
                         effective |= 32;
                     }
+                    if (flags & (1 << 14)) != 0 {
+                        effective |= 64;
+                    }
                 }
                 constants[26] |= effective;
             }
@@ -8534,6 +8549,40 @@ impl Gles {
         }
 
         drop(worded);
+        if crate::prof::take_draw_slot() {
+            let verts = match &draw.geometry {
+                Geometry::Triangles(t) => t.len() * 3,
+                Geometry::Shaded(s) => s.indices.len(),
+            };
+            let fog_on = (r[REG_UPDATE_BUFFER] & 7) == 5;
+            let (c_w, c_h) = (self.surfaces[color].width, self.surfaces[color].height);
+            if let Some(lighting) = draw.lighting {
+                let metrics = self.table_metrics.as_ref().map(|(_, m)| m);
+                let src_flags = sources.map(|s| s.is_some());
+                let depth_flags = depth_map.w_buffer as u32 | (shaded as u32) << 1;
+                let (consts, lshape) = fragment_constants(r, enabled, split, src_flags, depth_flags, writes_depth, Some(&words[LIGHTING_BASE..]));
+                let sec_mask = sources::combiner_secondary_mask(&consts) & 7;
+                let hw_lut = (words[UNIFORM_WORDS - 3] & 1) != 0;
+                let compact = hw_lut && sources::can_compact_loop(&lshape);
+                let st = lighting.prof_stats(metrics, sec_mask);
+                crate::prof::event(|s| {
+                    use std::fmt::Write;
+                    let _ = write!(
+                        s,
+                        "draw_lit dst={}x{} verts={verts} lit=1 compact={} hw_lut={} fog={} shad={} sec={sec_mask} n={}/{} dir={} pt={} dist={} spot={} amb0={} sp0={} sp1={} cull_ex={} hdr={} d0z={} chi={} bump={} rr={:.3}",
+                        c_w, c_h, compact as u8, hw_lut as u8, fog_on as u8, st.shadow as u8,
+                        st.n_active, st.n_raw, st.n_dir, st.n_point, st.n_dist, st.n_spot,
+                        st.n_amb0, st.n_sp0_nz, st.n_sp1_nz, st.n_cull_exact, st.n_hdr,
+                        st.d0_zero_neg as u8, st.clamp_hi as u8, st.bump as u8, st.rr_min_sq
+                    );
+                });
+            } else {
+                crate::prof::event(|s| {
+                    use std::fmt::Write;
+                    let _ = write!(s, "draw_lit dst={}x{} verts={verts} lit=0 fog={}", c_w, c_h, fog_on as u8);
+                });
+            }
+        }
         let color_mask = if r[REG_COLOR_BUFFER_WRITE] != 0 { (r[REG_DEPTH_COLOR_MASK] >> 8) & 0xF } else { 0 };
         let mask = r[REG_DEPTH_COLOR_MASK];
         let writable = r[REG_DEPTH_STENCIL_WRITE] != 0;
@@ -8580,7 +8629,7 @@ impl Gles {
                     (ds.addr, ds.width, ds.height, ds.tiled)
                 };
                 if let Some(&div) = self.aa_div.get(&(c_addr, c_w, c_h)) {
-                    if d_tiled && d_w == c_w && d_h == c_h && !self.aa_forbidden.contains(&(d_addr, d_w, d_h)) {
+                    if d_tiled && d_w == c_w && d_h == c_h && !self.aa_forbidden.contains_key(&(d_addr, d_w, d_h)) {
                         self.aa_div.insert((d_addr, d_w, d_h), div);
                     }
                 } else {

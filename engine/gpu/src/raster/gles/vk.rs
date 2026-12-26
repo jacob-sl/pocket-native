@@ -2120,7 +2120,33 @@ void main() {
         }
         self.recorder.end_3d_pass(&self.device);
         let program = self.made_for(area, program, values)?;
-        if self.computes.get(program.0).ok_or("no such compute shader")?.paint.is_some() {
+        let is_paint = self.computes.get(program.0).ok_or("no such compute shader")?.paint.is_some();
+        if crate::prof::active() {
+            let serial = self.recorder.serial;
+            let val = |name: &str| values.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+            let scale = val("scale").unwrap_or(&[0, 0]);
+            let in_f = val("input_format").and_then(|v| v.first().copied()).unwrap_or(-1);
+            let out_f = val("output_format").and_then(|v| v.first().copied()).unwrap_or(-1);
+            let flip = val("flip").and_then(|v| v.first().copied()).unwrap_or(-1);
+            let lrg = val("levels_rg").unwrap_or(&[-1, -1]);
+            let opq = val("opaque").and_then(|v| v.first().copied()).unwrap_or(-1);
+            let sw = self.images.get(images[0].0).map(|i| i.extent).unwrap_or((0, 0));
+            let dw = self.images.get(images[1].0).map(|i| i.extent).unwrap_or((0, 0));
+            let sep = self.images.get(images[0].0).is_some_and(|i| i.sampled != i.view);
+            crate::prof::event(|s| {
+                use std::fmt::Write;
+                let _ = write!(
+                    s,
+                    "disp serial={serial} src={}({}x{}) dst={}({}x{}) area=({},{},{}x{}) sc=({},{}) fmt={}->{} flip={flip} lrg=({},{}) opq={opq} paint={} sep={}",
+                    images[0].0, sw.0, sw.1, images[1].0, dw.0, dw.1,
+                    area[0], area[1], area[2], area[3],
+                    scale.first().copied().unwrap_or(0), scale.get(1).copied().unwrap_or(0),
+                    in_f, out_f, lrg.first().copied().unwrap_or(-1), lrg.get(1).copied().unwrap_or(-1),
+                    is_paint as u8, sep as u8
+                );
+            });
+        }
+        if is_paint {
             let compute = self.computes.get(program.0).unwrap();
             let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
             if let (Some(paint), Some((_, pass_dc, pass_ld))) = (&compute.paint, self.painter) {

@@ -1,10 +1,23 @@
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static END_US: AtomicU64 = AtomicU64::new(0);
 static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
+static DRAW_BUDGET: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn take_draw_slot() -> bool {
+    if !active() {
+        return false;
+    }
+    let cur = DRAW_BUDGET.load(Ordering::Relaxed);
+    if cur == 0 {
+        return false;
+    }
+    DRAW_BUDGET.fetch_sub(1, Ordering::Relaxed) > 0
+}
 
 struct State {
     out_path: String,
@@ -62,6 +75,7 @@ pub fn tick() {
     append_fdinfo(&mut lines, 0);
     if let Ok(mut guard) = STATE.lock() {
         *guard = Some(State { out_path, start_us: now, lines });
+        DRAW_BUDGET.store(1200, Ordering::Release);
         END_US.store(now + dur_ms * 1000, Ordering::Release);
         ACTIVE.store(true, Ordering::Release);
     }

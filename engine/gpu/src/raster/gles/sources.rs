@@ -610,7 +610,7 @@ pub(super) fn can_compact_loop(shape: &[u32]) -> bool {
 }
 
 pub(super) fn combiner_secondary_mask(constants: &[u32; FRAGMENT_CONSTANTS]) -> u8 {
-    if constants[27] != 0 {
+    if constants[29] != 0 {
         return 7;
     }
     let inputs = |op: u32| match op {
@@ -669,7 +669,7 @@ vec3 lm8_c10(uint u) {
 /// Compact runtime-loop lighting block (inlined in combination()) for Mali-G52 TBDR.
 /// Returns (block, late_shadow_alpha_unit) so texture sampling can run after lighting
 /// whenever lighting only needs shadow alpha (or no textures at all).
-fn lighting_source_compact(shape: &[u32], sec_mask: u8, no_spec0: bool, no_spec1: bool) -> (String, Option<u32>) {
+fn lighting_source_compact(shape: &[u32], sec_mask: u8, no_spec0: bool, no_spec1: bool, fast_c8: bool) -> (String, Option<u32>) {
     let (_config, count, _bump, shadow) = (shape[0], shape[1] as usize, shape[2], shape[3]);
     let fresnel_primary = shape[4] != 0;
     let mut any_dir = false;
@@ -945,13 +945,30 @@ fn lighting_source_compact(shape: &[u32], sec_mask: u8, no_spec0: bool, no_spec1
 ";
         }
     }
+    let unpack_rgb = |src_expr: &str| -> String {
+        if fast_c8 {
+            format!("unpackUnorm4x8({src_expr}).rgb")
+        } else {
+            format!("lm8_c10({src_expr})")
+        }
+    };
     let unpack_spec = |src_expr: &str| -> String {
-        match spec_ch {
-            1 => format!("(float(({src_expr} >> 20u) & 1023u) * (1.0 / 255.0))"),
-            2 => format!("(float(({src_expr} >> 10u) & 1023u) * (1.0 / 255.0))"),
-            4 => format!("(float({src_expr} & 1023u) * (1.0 / 255.0))"),
-            3 => format!("(vec2(float(({src_expr} >> 20u) & 1023u), float(({src_expr} >> 10u) & 1023u)) * (1.0 / 255.0))"),
-            _ => format!("lm8_c10({src_expr})"),
+        if fast_c8 {
+            match spec_ch {
+                1 => format!("unpackUnorm4x8({src_expr}).r"),
+                2 => format!("unpackUnorm4x8({src_expr}).g"),
+                4 => format!("unpackUnorm4x8({src_expr}).b"),
+                3 => format!("unpackUnorm4x8({src_expr}).rg"),
+                _ => format!("unpackUnorm4x8({src_expr}).rgb"),
+            }
+        } else {
+            match spec_ch {
+                1 => format!("(float(({src_expr} >> 20u) & 1023u) * (1.0 / 255.0))"),
+                2 => format!("(float(({src_expr} >> 10u) & 1023u) * (1.0 / 255.0))"),
+                4 => format!("(float({src_expr} & 1023u) * (1.0 / 255.0))"),
+                3 => format!("(vec2(float(({src_expr} >> 20u) & 1023u), float(({src_expr} >> 10u) & 1023u)) * (1.0 / 255.0))"),
+                _ => format!("lm8_c10({src_expr})"),
+            }
         }
     };
     let sh_swiz = match spec_ch {
@@ -978,10 +995,8 @@ fn lighting_source_compact(shape: &[u32], sec_mask: u8, no_spec0: bool, no_spec1
 ";
         out += &format!("        vec3 pa = atten * {p_mul};
 ");
-        out += "        diff_acc += lm8_c10(opt_lights[k].col.x) * (max(dot_ln, 0.0) * pa);
-";
-        out += "        diff_acc += lm8_c10(cy) * pa;
-";
+        out += &format!("        diff_acc += {} * (max(dot_ln, 0.0) * pa);\n", unpack_rgb("opt_lights[k].col.x"));
+        out += &format!("        diff_acc += {} * pa;\n", unpack_rgb("cy"));
         if spec_ch != 0 {
             out += &format!("        {sa_ty} sa = atten * {s_mul};
 ");
@@ -1011,10 +1026,8 @@ fn lighting_source_compact(shape: &[u32], sec_mask: u8, no_spec0: bool, no_spec1
             }
         }
     } else {
-        out += "        diff_acc += lm8_c10(opt_lights[k].col.x) * (max(dot_ln, 0.0) * atten);
-";
-        out += "        diff_acc += lm8_c10(opt_lights[k].col.y) * atten;
-";
+        out += &format!("        diff_acc += {} * (max(dot_ln, 0.0) * atten);\n", unpack_rgb("opt_lights[k].col.x"));
+        out += &format!("        diff_acc += {} * atten;\n", unpack_rgb("opt_lights[k].col.y"));
         if spec_ch != 0 {
             if want_sp0 {
                 out += &format!("        spec_acc += {} * (lm8_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * atten);
@@ -1422,11 +1435,11 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     // folding a constant away still costs the driver as much as the code
     let stages = if dynamic { String::new() } else { combiner_source(constants) };
     let (lights, compact_lit, late_shadow_a) = if constants[26] != 0 && stages.contains("fragment_") && !lighting.is_empty() {
-        let mode = (if constants[26] & 4 != 0 { 2 } else if constants[26] & 2 != 0 { 1 } else { 0 }) | (constants[26] & 56);
+        let mode = (if constants[26] & 4 != 0 { 2 } else if constants[26] & 2 != 0 { 1 } else { 0 }) | (constants[26] & 120);
         if (mode & 3) >= 2 && can_compact_loop(lighting) {
             let sec_mask = combiner_secondary_mask(constants) & 7;
             let eff_sec = if (mode & 32) != 0 { sec_mask & !1 } else { sec_mask };
-            let (code, late_a) = lighting_source_compact(lighting, eff_sec, (mode & 8) != 0, (mode & 16) != 0);
+            let (code, late_a) = lighting_source_compact(lighting, eff_sec, (mode & 8) != 0, (mode & 16) != 0, (mode & 64) != 0);
             (code, true, late_a)
         } else {
             (lighting_source(lighting), false, None)

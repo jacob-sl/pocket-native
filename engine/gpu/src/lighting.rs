@@ -199,7 +199,11 @@ impl Tables {
                 (c * c).clamp(0.0, 0.9999)
             }
         };
-        TableMetrics { smooth, smooth_signed, dist_max_place, spot_min_cos, rr_min_sq }
+        let d0_zero_neg = {
+            let e = &self.entries[DISTRIBUTION0];
+            e[0][0] <= 0.0 && (128..=255).all(|i| e[i][0] <= 0.0 && (e[i][0] + e[i][1]) <= 0.0)
+        };
+        TableMetrics { smooth, smooth_signed, dist_max_place, spot_min_cos, rr_min_sq, d0_zero_neg }
     }
 }
 
@@ -210,6 +214,26 @@ pub(crate) struct TableMetrics {
     pub(crate) smooth_signed: [bool; 8],
     pub(crate) dist_max_place: [f32; 8],
     pub(crate) spot_min_cos: [f32; 8],
+    pub(crate) rr_min_sq: f32,
+    pub(crate) d0_zero_neg: bool,
+}
+
+pub(crate) struct LightingProfStats {
+    pub(crate) n_raw: u8,
+    pub(crate) n_active: u8,
+    pub(crate) n_dir: u8,
+    pub(crate) n_point: u8,
+    pub(crate) n_dist: u8,
+    pub(crate) n_spot: u8,
+    pub(crate) n_amb0: u8,
+    pub(crate) n_sp0_nz: u8,
+    pub(crate) n_sp1_nz: u8,
+    pub(crate) n_cull_exact: u8,
+    pub(crate) n_hdr: u8,
+    pub(crate) d0_zero_neg: bool,
+    pub(crate) clamp_hi: bool,
+    pub(crate) bump: bool,
+    pub(crate) shadow: bool,
     pub(crate) rr_min_sq: f32,
 }
 
@@ -527,6 +551,9 @@ impl Lighting {
         let mut packed = [[0u32; 16]; 8];
         let mut dir_mask: u32 = 0;
         let mut spot_nibbles: u32 = 0xFFFF_FFFF;
+        let mut all_8bit = true;
+        let fits_8bit = |c: u32| ((c >> 20) & 0x3FF) <= 255 && ((c >> 10) & 0x3FF) <= 255 && (c & 0x3FF) <= 255;
+        let c10_to_c8 = |c: u32| ((c >> 20) & 0xFF) | (((c >> 10) & 0xFF) << 8) | ((c & 0xFF) << 16);
         for light in &self.lights {
             let c_diff = pack_c10(light.diffuse);
             let c_amb = pack_c10(light.ambient);
@@ -555,6 +582,9 @@ impl Lighting {
                 if light.spotlight && !m.smooth[SPOTLIGHT + light.number] {
                     hw_lut_ok = false;
                 }
+            }
+            if all_8bit && !(fits_8bit(c_diff) && fits_8bit(c_amb) && fits_8bit(mask_c10(c_sp0)) && fits_8bit(mask_c10(c_sp1))) {
+                all_8bit = false;
             }
             let (bias, scale) = light.distance.unwrap_or((0.0, 0.0));
             let r_max_sq = if let Some((b, s)) = light.distance {
@@ -603,11 +633,74 @@ impl Lighting {
             ];
             active += 1;
         }
+        if all_8bit && active > 0 {
+            dir_mask |= 1 << 14;
+            for entry in &mut packed[..active as usize] {
+                entry[12] = c10_to_c8(entry[12] & 0x3FFF_FFFF) | (entry[12] & (1 << 30));
+                entry[13] = c10_to_c8(entry[13] & 0x3FFF_FFFF) | (entry[13] & (1 << 31));
+                entry[14] = c10_to_c8(entry[14]);
+                entry[15] = c10_to_c8(entry[15]);
+            }
+        }
         for entry in packed {
             words.extend(entry);
         }
         let rr_u16 = metrics.map_or(0u32, |m| (m.rr_min_sq.clamp(0.0, 0.9999) * 65535.0).floor() as u32);
         words.extend([active, (hw_lut_ok as u32) | (rr_u16 << 16), dir_mask, spot_nibbles]);
+    }
+
+    /// Pure diagnostic breakdown of active lights for opt-in telemetry.
+    pub(crate) fn prof_stats(&self, metrics: Option<&TableMetrics>, sec_mask: u8) -> LightingProfStats {
+        let d0_zero_neg = metrics.is_some_and(|m| m.d0_zero_neg);
+        let rr_min_sq = metrics.map_or(0.0, |m| m.rr_min_sq);
+        let mut st = LightingProfStats {
+            n_raw: self.lights.len() as u8,
+            n_active: 0,
+            n_dir: 0,
+            n_point: 0,
+            n_dist: 0,
+            n_spot: 0,
+            n_amb0: 0,
+            n_sp0_nz: 0,
+            n_sp1_nz: 0,
+            n_cull_exact: 0,
+            n_hdr: 0,
+            d0_zero_neg,
+            clamp_hi: self.clamp_highlights,
+            bump: !matches!(self.bump, Bump::None),
+            shadow: self.shadow.is_some(),
+            rr_min_sq,
+        };
+        let mask_c10 = |c: u32| -> u32 {
+            let mut m = 0u32;
+            if (sec_mask & 1) != 0 { m |= c & (0x3FF << 20); }
+            if (sec_mask & 2) != 0 { m |= c & (0x3FF << 10); }
+            if (sec_mask & 4) != 0 { m |= c & 0x3FF; }
+            m
+        };
+        let is_hdr = |c: u32| ((c >> 20) & 0x3FF) > 255 || ((c >> 10) & 0x3FF) > 255 || (c & 0x3FF) > 255;
+        for light in &self.lights {
+            let c_diff = pack_c10(light.diffuse);
+            let c_amb = pack_c10(light.ambient);
+            let m_sp0 = mask_c10(pack_c10(light.specular0));
+            let m_sp1 = mask_c10(pack_c10(light.specular1));
+            if (c_diff | c_amb | m_sp0 | m_sp1) == 0 { continue; }
+            if let Some(m) = metrics {
+                if light.distance.is_some() && m.dist_max_place[light.number] < 0.0 { continue; }
+                if light.spotlight && m.spot_min_cos[light.number] > 1.0 { continue; }
+            }
+            st.n_active += 1;
+            if light.directional { st.n_dir += 1; } else { st.n_point += 1; }
+            if light.distance.is_some() { st.n_dist += 1; }
+            if light.spotlight { st.n_spot += 1; }
+            if c_amb == 0 { st.n_amb0 += 1; }
+            if m_sp0 != 0 { st.n_sp0_nz += 1; }
+            if m_sp1 != 0 { st.n_sp1_nz += 1; }
+            if is_hdr(c_diff) || is_hdr(c_amb) || is_hdr(m_sp0) || is_hdr(m_sp1) { st.n_hdr += 1; }
+            let can_cull = c_amb == 0 && (self.clamp_highlights || ((m_sp0 == 0 || d0_zero_neg) && m_sp1 == 0));
+            if can_cull { st.n_cull_exact += 1; }
+        }
+        st
     }
 
     /// the primary and secondary fragment colors of a fragment whose

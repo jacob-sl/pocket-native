@@ -920,7 +920,7 @@ impl Default for Advanced {
             third_core: false,
             second_core: false,
             unlock_frame_rate: false,
-            aa_cap: false,
+            aa_cap: true,
             dynamic_resolution: true,
         }
     }
