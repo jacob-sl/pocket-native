@@ -5,6 +5,11 @@ use std::sync::Mutex;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static END_US: AtomicU64 = AtomicU64::new(0);
 static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
+// Probe builds only. Exactly one mode per capture. Split submissions
+// intentionally perturb queueing and must never enter a performance A/B.
+static MODE: AtomicU32 = AtomicU32::new(0);
+pub fn split() -> bool { active() && MODE.load(Ordering::Relaxed) == 3 }
+
 static DRAW_BUDGET: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
@@ -70,12 +75,17 @@ pub fn tick() {
     let mut parts = content.split_whitespace();
     let out_path = parts.next().unwrap_or("/tmp/pn_prof_out.txt").to_owned();
     let dur_ms: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(3000);
+    let mode = match parts.next() {
+        Some("split") => 3,
+        _ => 0,
+    };
+    MODE.store(mode, Ordering::Release);
     let mut lines = Vec::with_capacity(8192);
-    lines.push(format!("0 start t_us={now} dur_ms={dur_ms} quarters={}", crate::quarters()));
+    lines.push(format!("0 start t_us={now} dur_ms={dur_ms} mode={mode} quarters={}", crate::quarters()));
     append_fdinfo(&mut lines, 0);
     if let Ok(mut guard) = STATE.lock() {
         *guard = Some(State { out_path, start_us: now, lines });
-        DRAW_BUDGET.store(1200, Ordering::Release);
+        DRAW_BUDGET.store(if mode == 3 { 1200 } else { 0 }, Ordering::Release);
         END_US.store(now + dur_ms * 1000, Ordering::Release);
         ACTIVE.store(true, Ordering::Release);
     }
@@ -172,4 +182,8 @@ fn append_fdinfo(lines: &mut Vec<String>, rel_us: u64) {
     {
         let _ = (lines, rel_us);
     }
+}
+
+thread_local! {
+    pub static PICTURE: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((0, false)) };
 }

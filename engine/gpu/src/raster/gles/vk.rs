@@ -425,6 +425,8 @@ impl Recorder {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(device.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.device.create_command_pool(&info, None) }.map_err(vk_error("create a command pool"))?;
         let clock = if device.caps.sync_files { device.sync_semaphore().ok().map(|semaphore| Clock { spare: vec![semaphore], free: 0 }) } else { None };
+        let family = unsafe { device.instance.get_physical_device_queue_family_properties(device.physical) };
+        log::info!("queue timestampValidBits={}", family[device.family as usize].timestamp_valid_bits);
         let mut recorder = Recorder { pool, clock, timed: VecDeque::new(), command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pass_had_shadow: false, pending_copies: Vec::new(), pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0, prof_draws: 0, prof_verts: 0, prof_shadow: 0, prof_pass_desc: String::new() };
         recorder.begin(device)?;
         Ok(recorder)
@@ -630,7 +632,12 @@ impl Recorder {
                     if serial > until {
                         break;
                     }
+                    let before = crate::prof::active().then(crate::prof::now_us);
                     device.finish(fence).map_err(vk_error("wait for the GPU"))?;
+                    if let Some(start) = before {
+                        let us = crate::prof::now_us() - start;
+                        crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "gpu_wait serial={serial} us={us}"); });
+                    }
                 }
                 device.device.destroy_fence(fence, None);
                 device.device.reset_command_buffer(command, vk::CommandBufferResetFlags::empty()).map_err(vk_error("reset a command buffer"))?;
@@ -2168,6 +2175,9 @@ void main() {
     /// a compute shader run over groups, reading images[0] and writing area,
     /// x, y, width and height, of images[1].
     pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32), area: [i32; 4]) -> Result<(), String> {
+        if crate::prof::split() && self.recorder.pass.is_some() {
+            self.recorder.submit(&self.device)?;
+        }
         self.recorder.recorded += 1;
         self.mark_depth_read(images[0].0);
         for texture in images {
@@ -2322,6 +2332,9 @@ void main() {
         self.mark_depth_read(source.0);
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
         self.recorder.end_pass(&self.device);
+        if crate::prof::split() {
+            crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "blit serial={} rects={rects:?}", self.recorder.serial); });
+        }
         let format = self.images.get(source.0).ok_or("no such texture")?.format;
         let blits = match self.blits.iter().find(|(known, _)| *known == format) {
             Some(&(_, blits)) => blits,
@@ -2668,6 +2681,9 @@ void main() {
     /// a screen drawn into a display buffer's image of its size, what that
     /// held before let go of.
     pub(super) fn draw_plane(&mut self, texture: glow::Texture, plane: glow::Texture) -> Result<Read, String> {
+        if crate::prof::split() && self.recorder.recorded != 0 {
+            self.recorder.submit(&self.device)?;
+        }
         self.flush_clears(|pending| pending == texture.0);
         self.recorder.end_pass(&self.device);
         let command = self.recorder.command;
@@ -3128,6 +3144,12 @@ void main() {
     }
 
     pub(super) fn submit(&mut self, job: DrawJob) -> Result<(), String> {
+        if crate::prof::split() && self.recorder.recorded > 0 && (
+            !self.recorder.pending_copies.is_empty() ||
+            (self.recorder.pass.is_some() && self.recorder.pass_had_shadow != job.shadow.is_some())
+        ) {
+            self.recorder.submit(&self.device)?;
+        }
         let viewport = match &job.geometry {
             Submit::Triangles { viewport, .. } | Submit::Shaded { viewport, .. } => *viewport,
         };

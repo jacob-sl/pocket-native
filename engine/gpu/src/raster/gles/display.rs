@@ -684,6 +684,10 @@ impl Kms {
             if FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0 {
                 let at = FLIPPED_AT.load(std::sync::atomic::Ordering::Relaxed);
                 let slack = FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.asked);
+                crate::prof::event(|s| {
+                    use std::fmt::Write;
+                    let _ = write!(s, "kms seq={at} at_us={} asked_us={} queue_us={slack}", FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed), self.asked);
+                });
                 if slack < 100_000 {
                     self.slack = (self.slack.0 + slack, self.slack.1 + 1);
                     let period = (PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed) / 1000) as f64;

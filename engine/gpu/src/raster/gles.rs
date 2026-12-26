@@ -2356,6 +2356,7 @@ unsafe fn plane_later(gl: &glow::Context, texture: glow::Texture) -> Option<(vk:
 /// being read back or drawn into which display buffer.
 #[cfg(feature = "vulkan")]
 struct Late {
+    picture: (u64, bool),
     parts: Vec<Part>,
     reads: Vec<(usize, vk::Read, Option<usize>)>,
     frames: u32,
@@ -2397,6 +2398,10 @@ fn show_late(gl: GlRef) {
                 Err(error) => log::error!("Vulkan could not show a screen, {error}"),
             }
         }
+        crate::prof::event(|s| {
+            use std::fmt::Write;
+            let _ = write!(s, "ready frame={} unique={}", late.picture.0, late.picture.1 as u8);
+        });
         show_counted(gl, late.parts, late.frames, &late.presenting, &late.waiter);
         #[cfg(not(target_os = "android"))]
         PLANES.with_borrow_mut(|open| {
@@ -6744,6 +6749,12 @@ impl Gles {
         };
         let ((target_shape, target_tiled, mut target), (source_shape, source_tiled, mut source)) = (shape(s), shape(o));
         let delta = (lo - o.addr) as i32 - (from * s.row_bytes()) as i32;
+        if crate::prof::split() {
+            crate::prof::event(|line| {
+                use std::fmt::Write;
+                let _ = write!(line, "reinterpret src={source_shape:?} dst={target_shape:?} tiled={target_tiled},{source_tiled} delta={delta} rows={from}..{to} q={},{},{},{}", o.qx, o.qy, s.qx, s.qy);
+            });
+        }
         let program = match self.reinterpreter {
             Some(program) => program,
             None => {
@@ -7440,7 +7451,13 @@ impl Gles {
         while self.presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 {
             std::thread::park_timeout(std::time::Duration::from_millis(2));
         }
-        crate::PANEL_HELD.fetch_add(held.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let held_us = held.elapsed().as_micros() as u64;
+        crate::PANEL_HELD.fetch_add(held_us, std::sync::atomic::Ordering::Relaxed);
+        let picture = crate::prof::PICTURE.get();
+        crate::prof::event(|s| {
+            use std::fmt::Write;
+            let _ = write!(s, "enqueue frame={} unique={} held_us={held_us}", picture.0, picture.1 as u8);
+        });
         self.presenting.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let (presenting, waiter) = (self.presenting.clone(), std::thread::current());
         let gl = self.gl;
@@ -7476,7 +7493,7 @@ impl Gles {
                 if let Err(error) = vk(|vk| vk.send()) {
                     log::error!("Vulkan could not send its work, {error}");
                 }
-                LATE.with_borrow_mut(|late| late.push_back(Late { parts, reads, frames, presenting, waiter }));
+                LATE.with_borrow_mut(|late| late.push_back(Late { picture, parts, reads, frames, presenting, waiter }));
                 return;
             }
             show_counted(gl, parts, frames, &presenting, &waiter);

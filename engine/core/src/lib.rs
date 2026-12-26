@@ -360,6 +360,7 @@ impl System {
 
     /// runs one frame's worth of emulation.
     pub fn run_frame(&mut self) -> FrameOutcome {
+        zakuro_gpu::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "cpu_start frame={}", self.frames); });
         self.start_code();
         self.leave_changed_code();
         self.take_up_newer();
@@ -977,6 +978,7 @@ impl System {
     fn end_frame(&mut self) {
         dual::touched();
         self.frames += 1;
+        zakuro_gpu::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "cpu_end frame={}", self.frames - 1); });
         if dual::any_active() && self.frames.is_multiple_of(600) {
             dual::report();
         }
@@ -1484,10 +1486,13 @@ impl System {
             if !skipped {
                 waiter.wait(|| presents.load(Ordering::SeqCst) == 0);
             }
-            PRESENT_WAITED.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let waited = start.elapsed().as_micros() as u64;
+            PRESENT_WAITED.fetch_add(waited, Ordering::Relaxed);
+            zakuro_gpu::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "present_wait frame={frame} us={waited}"); });
             presents.fetch_add(1, Ordering::AcqRel);
         }
         self.gpu_work(&[], move |gpu, _, guest| {
+            zakuro_gpu::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "present_start frame={frame}"); });
             let state = Some(gpu.showing(guest));
             // pictures between the new one and the one before go up until
             // the newer, which comes no later than the longest blended after
@@ -1532,9 +1537,12 @@ impl System {
                 };
                 shown[index] = Some((image, area));
             }
+            let unique = new && !black && addresses != (0, 0);
+            zakuro_gpu::prof::PICTURE.set((frame, unique));
             gpu.present_panel(shown, cursor, overlays, smooth, interpolate, frames);
-            if new && !black && addresses != (0, 0) {
+            if unique {
                 UNIQUE_SHOWN.fetch_add(1, Ordering::Relaxed);
+                zakuro_gpu::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "unique frame={frame}"); });
             }
             if let Some((presents, waiter)) = presents {
                 if presents.fetch_sub(1, Ordering::SeqCst) == 1 {
