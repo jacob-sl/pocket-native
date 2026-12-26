@@ -816,6 +816,8 @@ pub(crate) const SHADOW: u32 = 7;
 pub(crate) const DRAW: u32 = 8;
 pub(crate) const TABLES: u32 = 9;
 pub(crate) const SHADING: u32 = 10;
+pub(crate) const TABLES_TEX: u32 = 11;
+pub(crate) const TABLES_TEX_SAMPLER: u32 = 23;
 pub(crate) const VERTEX_STRIDE: u32 = 96;
 
 const FACTORS: [vk::BlendFactor; 15] = [
@@ -884,6 +886,8 @@ impl Device {
         bindings.push(binding(DRAW, vk::DescriptorType::UNIFORM_BUFFER, fragment));
         bindings.push(binding(TABLES, vk::DescriptorType::STORAGE_BUFFER, fragment));
         bindings.push(binding(SHADING, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::VERTEX));
+        bindings.push(binding(TABLES_TEX, vk::DescriptorType::SAMPLED_IMAGE, fragment));
+        bindings.push(binding(TABLES_TEX_SAMPLER, vk::DescriptorType::SAMPLER, fragment));
         let flags = if self.push.is_some() { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
         unsafe {
             let set = self.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(vk_error("create a descriptor set layout"))?;
@@ -1142,6 +1146,7 @@ pub(crate) fn spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, 
     };
     let words = std::panic::catch_unwind(run).unwrap_or_else(|_| Err("naga panicked".to_owned()))?;
     let words = if swaps { swapped(words)? } else { words };
+    let words = if source.contains("lm8_lut_u(") { dont_unroll(words) } else { words };
     let words = if source.contains("in vec4 raw_") { kinds(words) } else { words };
     let Some(full) = source.lines().find_map(|line| line.strip_prefix("// half but for")) else { return Ok(words) };
     Ok(relaxed(words, &full.split_whitespace().filter_map(|location| location.parse().ok()).collect::<Vec<_>>()))
@@ -1157,6 +1162,20 @@ fn instructions(words: &[u32]) -> Vec<(usize, u32, &[u32])> {
         at += count;
     }
     out
+}
+
+/// mark OpLoopMerge with DontUnroll (0x2) on compact lighting loops so Mesa NIR
+/// does not unroll them into 16 KB (overflowing Mali-G52 L1 I-cache).
+fn dont_unroll(mut words: Vec<u32>) -> Vec<u32> {
+    let mut at = 5;
+    while at < words.len() {
+        let wc = (words[at] >> 16).max(1) as usize;
+        if (words[at] & 0xFFFF) == 246 && wc >= 4 && at + 3 < words.len() {
+            words[at + 3] = (words[at + 3] & !1) | 2;
+        }
+        at += wc;
+    }
+    words
 }
 
 /// the constants of KIND made ones the pipeline gives, which naga can't write.

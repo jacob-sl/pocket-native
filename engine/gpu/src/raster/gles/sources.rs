@@ -561,13 +561,514 @@ pub(super) fn lighting_shape(w: &[u32]) -> Vec<u32> {
     let count = w[1] as usize;
     let mut shape = Vec::with_capacity(29 + count * 2);
     shape.extend_from_slice(&w[..8]);
+    let one = 1.0f32.to_bits();
+    let mut all_scales_one = true;
     for i in 0..7 {
         shape.extend([w[8 + i * 4], w[9 + i * 4], w[10 + i * 4]]);
+        if w[8 + i * 4] != 0 && w[8 + i * 4 + 3] != one {
+            all_scales_one = false;
+        }
+    }
+    if all_scales_one {
+        shape[7] |= 1 << 8;
     }
     for slot in 0..count {
         shape.extend([w[40 + slot * 36 + 32], w[40 + slot * 36 + 33]]);
     }
     shape
+}
+
+pub(super) fn can_compact_loop(shape: &[u32]) -> bool {
+    if shape.len() < 29 {
+        return false;
+    }
+    let (config, count, bump, shadow) = (shape[0], shape[1] as usize, shape[2], shape[3]);
+    let (fresnel_p, fresnel_s, clamp_hi, needs) = (shape[4] != 0, shape[5] != 0, shape[6] != 0, shape[7]);
+    let all_scales_one = needs & (1 << 8) != 0;
+    let lookup = |i: usize| (shape[8 + i * 3] != 0, shape[9 + i * 3], shape[10 + i * 3] != 0);
+    if config != 0 || count == 0 || bump != 0 || clamp_hi || !all_scales_one || fresnel_s {
+        return false;
+    }
+    if shadow & 0x100 != 0 {
+        return false;
+    }
+    if lookup(0) != (true, 3, false) || lookup(1).0 || lookup(2).0 || lookup(4).0 || lookup(5).0 || lookup(3) != (true, 0, true) {
+        return false;
+    }
+    let spot_l = lookup(6);
+    if spot_l.1 != 4 || !spot_l.2 {
+        return false;
+    }
+    for slot in 0..count {
+        let flags = shape[29 + slot * 2];
+        if flags & 0b1110 != 0 || (flags & 1 != 0 && flags & 16 != 0) {
+            return false;
+        }
+    }
+    let _ = fresnel_p;
+    true
+}
+
+pub(super) fn combiner_secondary_mask(constants: &[u32; FRAGMENT_CONSTANTS]) -> u8 {
+    if constants[27] != 0 {
+        return 7;
+    }
+    let inputs = |op: u32| match op {
+        0 => 1,
+        4 | 8 | 9 => 3,
+        _ => 2,
+    };
+    let mut mask = 0u8;
+    for stage in 0..6 {
+        let (source, operand, combiner, scale) = (constants[stage], constants[6 + stage], constants[12 + stage], constants[18 + stage]);
+        let passes = source & 0x000F_000F == 0x000F_000F && operand & 0x700F == 0 && combiner & 0x000F_000F == 0 && scale == 0;
+        if passes {
+            continue;
+        }
+        let (color_op, alpha_op) = ((combiner & 0xF).min(9), ((combiner >> 16) & 0xF).min(9));
+        for i in 0..inputs(color_op) {
+            if ((source >> (i * 4)) & 0xF) == 2 {
+                mask |= match (operand >> (i * 4)) & 0xF {
+                    0x2 | 0x3 => 0,
+                    0x4 | 0x5 => 1,
+                    0x8 | 0x9 => 2,
+                    0xC | 0xD => 4,
+                    _ => 7,
+                };
+            }
+        }
+        if color_op != 7 {
+            for i in 0..inputs(alpha_op) {
+                if ((source >> (16 + i * 4)) & 0xF) == 2 {
+                    mask |= match (operand >> (12 + i * 4)) & 0x7 {
+                        0 | 1 => 0,
+                        2 | 3 => 1,
+                        4 | 5 => 2,
+                        _ => 4,
+                    };
+                }
+            }
+        }
+    }
+    mask
+}
+
+const COMPACT_LIGHT_HELPERS: &str = r#"float lm8_lut_u(float x, float row_v, uint tbl) {
+    float e = clamp(floor(x * 256.0), 0.0, 255.0);
+    return lookup(tbl, uint(e), x * 256.0 - e);
+}
+float lm8_lut_s(float x, float row_v, uint tbl) {
+    float e = clamp(floor(x * 128.0), -128.0, 127.0);
+    return lookup(tbl, uint(int(e)) & 0xFFu, x * 128.0 - e);
+}
+vec3 lm8_c10(uint u) {
+    return vec3(float((u >> 20u) & 1023u), float((u >> 10u) & 1023u), float(u & 1023u)) * (1.0 / 255.0);
+}
+"#;
+
+/// Compact runtime-loop lighting block (inlined in combination()) for Mali-G52 TBDR.
+/// Returns (block, late_shadow_alpha_unit) so texture sampling can run after lighting
+/// whenever lighting only needs shadow alpha (or no textures at all).
+fn lighting_source_compact(shape: &[u32], sec_mask: u8, no_spec0: bool, no_spec1: bool) -> (String, Option<u32>) {
+    let (_config, count, _bump, shadow) = (shape[0], shape[1] as usize, shape[2], shape[3]);
+    let fresnel_primary = shape[4] != 0;
+    let mut any_dir = false;
+    let mut any_point = false;
+    let mut any_dist = false;
+    let mut all_dist = true;
+    let mut any_spot = false;
+    let mut any_shadow_rgb = false;
+    let has_shadow = shadow & 1 != 0;
+    let shadow_pri = has_shadow && (shadow & 0x200 != 0);
+    let shadow_sec = has_shadow && (shadow & 0x400 != 0);
+    for slot in 0..count {
+        let flags = shape[29 + slot * 2];
+        if flags & 1 != 0 {
+            any_dir = true;
+            all_dist = false;
+        } else {
+            any_point = true;
+        }
+        if flags & 16 != 0 { any_dist = true; } else { all_dist = false; }
+        if flags & 32 != 0 && shape[8 + 6 * 3] != 0 { any_spot = true; }
+        if flags & 64 != 0 && (shadow_pri || shadow_sec) { any_shadow_rgb = true; }
+    }
+    let mut out = String::with_capacity(2200);
+    out += "    {
+";
+    out += "    float q2 = dot(in_quaternion, in_quaternion);
+";
+    out += "    vec3 normal;
+";
+    out += "    if (q2 > 0.0) {
+";
+    out += "        float iq2 = 2.0 / q2;
+";
+    out += "        vec4 q = in_quaternion;
+";
+    out += "        normal = vec3((q.x * q.z + q.w * q.y) * iq2, (q.y * q.z - q.w * q.x) * iq2, 1.0 - (q.x * q.x + q.y * q.y) * iq2);
+";
+    out += "    } else {
+";
+    out += "        normal = vec3(0.0, 0.0, 1.0);
+";
+    out += "    }
+";
+    out += "    vec3 view = in_view.xyz;
+";
+    let want_sp0 = (sec_mask & 7) != 0 && !no_spec0;
+    let want_sp1 = (sec_mask & 7) != 0 && !no_spec1;
+    let effective_spec_ch = if want_sp0 || want_sp1 { sec_mask & 7 } else { 0 };
+    if want_sp1 {
+        out += "    float v2 = dot(view, view);
+";
+        out += "    float inv_v = v2 > 0.0 ? inversesqrt(v2) : 0.0;
+";
+        out += "    float dot_nv = dot(normal, view) * inv_v;
+";
+    }
+    if any_shadow_rgb {
+        out += &format!("    vec3 sh_rgb = textures{}.rgb;
+", (shadow >> 4) & 3);
+    }
+    out += "    vec3 diff_acc = global_ambient.rgb;
+";
+    let spec_ch = effective_spec_ch;
+    if spec_ch == 1 || spec_ch == 2 || spec_ch == 4 {
+        out += "    float spec_acc = 0.0;
+";
+    } else if spec_ch == 3 {
+        out += "    vec2 spec_acc = vec2(0.0);
+";
+    } else if spec_ch != 0 {
+        out += "    vec3 spec_acc = vec3(0.0);
+";
+    }
+    out += "    uint n = light_opt_meta.x;
+";
+    out += "    for (uint k = 0u; k < n; k++) {
+";
+    out += "        float atten = 1.0;
+";
+    out += "        float dot_ln;
+";
+    if want_sp1 {
+        out += "        float dot_vl;
+";
+    }
+    if any_dir && any_point {
+        out += "        if (((light_opt_meta.z >> k) & 1u) != 0u) {
+";
+        out += "            vec3 lv = opt_lights[k].pb.xyz;
+";
+        if any_spot {
+            out += "            uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;
+";
+            out += "            if (sn < 8u) {
+";
+            out += "                vec4 sp = opt_lights[k].sp;
+";
+            out += "                float sd = dot(lv, sp.xyz);
+";
+            out += "                if (sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w)) { atten = 0.0; } else { atten = lm8_lut_u(max(sd, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT); }
+";
+            out += "            }
+";
+        }
+        out += "            dot_ln = dot(lv, normal);
+";
+        if want_sp1 {
+            out += "            dot_vl = dot(view, lv) * inv_v;
+";
+        }
+        out += "        } else {
+";
+        out += "            vec3 lv = opt_lights[k].pb.xyz + view;
+";
+        out += "            float d2 = dot(lv, lv);
+";
+        if any_dist {
+            out += "            if (d2 >= opt_lights[k].ds.x) continue;
+";
+        }
+        if any_spot {
+            out += "            uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;
+";
+            out += "            float inv_d;
+";
+            out += "            if (sn < 8u) {
+";
+            out += "                vec4 sp = opt_lights[k].sp;
+";
+            out += "                float sd_raw = dot(lv, sp.xyz);
+";
+            out += "                if (sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w)) continue;
+";
+            out += "                inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
+";
+            out += "                atten = lm8_lut_u(max(sd_raw * inv_d, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);
+";
+            out += "                if (atten == 0.0) continue;
+";
+            out += "            } else {
+";
+            out += "                inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
+";
+            out += "            }
+";
+        } else {
+            out += "            float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
+";
+        }
+        out += "            dot_ln = dot(lv, normal) * inv_d;
+";
+        if want_sp1 {
+            out += "            dot_vl = dot(view, lv) * (inv_d * inv_v);
+";
+        }
+        if any_dist {
+            out += "            float dist = d2 * inv_d;
+";
+            out += "            vec2 dyz = opt_lights[k].ds.yz;
+";
+            out += "            if (dyz.y >= 0.0) {
+";
+            out += "                float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);
+";
+            out += "                atten *= lm8_lut_u(place, dyz.y, DISTANCE);
+";
+            out += "            }
+";
+        }
+        out += "        }
+";
+        if any_dist || any_spot {
+            out += "        if (atten == 0.0) continue;
+";
+        }
+    } else if any_dir {
+        out += "        vec3 lv = opt_lights[k].pb.xyz;
+";
+        if any_spot {
+            out += "        uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;
+";
+            out += "        if (sn < 8u) {
+";
+            out += "            vec4 sp = opt_lights[k].sp;
+";
+            out += "            float sd = dot(lv, sp.xyz);
+";
+            out += "            if (sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w)) continue;
+";
+            out += "            atten = lm8_lut_u(max(sd, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);
+";
+            out += "            if (atten == 0.0) continue;
+";
+            out += "        }
+";
+        }
+        out += "        dot_ln = dot(lv, normal);
+";
+        if want_sp1 {
+            out += "        dot_vl = dot(view, lv) * inv_v;
+";
+        }
+    } else {
+        out += "        vec3 lv = opt_lights[k].pb.xyz + view;
+";
+        out += "        float d2 = dot(lv, lv);
+";
+        if any_dist {
+            out += "        if (d2 >= opt_lights[k].ds.x) continue;
+";
+        }
+        if any_spot {
+            out += "        uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;
+";
+            out += "        float inv_d;
+";
+            out += "        if (sn < 8u) {
+";
+            out += "            vec4 sp = opt_lights[k].sp;
+";
+            out += "            float sd_raw = dot(lv, sp.xyz);
+";
+            out += "            if (sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w)) continue;
+";
+            out += "            inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
+";
+            out += "            atten = lm8_lut_u(max(sd_raw * inv_d, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);
+";
+            out += "            if (atten == 0.0) continue;
+";
+            out += "        } else {
+";
+            out += "            inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
+";
+            out += "        }
+";
+        } else {
+            out += "        float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
+";
+        }
+        out += "        dot_ln = dot(lv, normal) * inv_d;
+";
+        if want_sp1 {
+            out += "        dot_vl = dot(view, lv) * (inv_d * inv_v);
+";
+        }
+        if all_dist {
+            out += "        float dist = d2 * inv_d;
+";
+            out += "        vec2 dyz = opt_lights[k].ds.yz;
+";
+            out += "        float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);
+";
+            out += "        atten *= lm8_lut_u(place, dyz.y, DISTANCE);
+";
+            out += "        if (atten == 0.0) continue;
+";
+        } else if any_dist {
+            out += "        float dist = d2 * inv_d;
+";
+            out += "        vec2 dyz = opt_lights[k].ds.yz;
+";
+            out += "        if (dyz.y >= 0.0) {
+";
+            out += "            float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);
+";
+            out += "            atten *= lm8_lut_u(place, dyz.y, DISTANCE);
+";
+            out += "        }
+";
+            out += "        if (atten == 0.0) continue;
+";
+        }
+    }
+    let unpack_spec = |src_expr: &str| -> String {
+        match spec_ch {
+            1 => format!("(float(({src_expr} >> 20u) & 1023u) * (1.0 / 255.0))"),
+            2 => format!("(float(({src_expr} >> 10u) & 1023u) * (1.0 / 255.0))"),
+            4 => format!("(float({src_expr} & 1023u) * (1.0 / 255.0))"),
+            3 => format!("(vec2(float(({src_expr} >> 20u) & 1023u), float(({src_expr} >> 10u) & 1023u)) * (1.0 / 255.0))"),
+            _ => format!("lm8_c10({src_expr})"),
+        }
+    };
+    let sh_swiz = match spec_ch {
+        1 => ".r",
+        2 => ".g",
+        4 => ".b",
+        3 => ".rg",
+        _ => "",
+    };
+    let sh_one = match spec_ch {
+        1 | 2 | 4 => "1.0",
+        3 => "vec2(1.0)",
+        _ => "vec3(1.0)",
+    };
+    let sa_ty = match spec_ch {
+        1 | 2 | 4 => "float",
+        3 => "vec2",
+        _ => "vec3",
+    };
+    if any_shadow_rgb {
+        let p_mul = if shadow_pri { "((cy & 0x80000000u) != 0u ? sh_rgb : vec3(1.0))" } else { "vec3(1.0)" };
+        let s_mul = if shadow_sec { format!("((cy & 0x80000000u) != 0u ? sh_rgb{sh_swiz} : {sh_one})") } else { sh_one.to_owned() };
+        out += "        uint cy = opt_lights[k].col.y;
+";
+        out += &format!("        vec3 pa = atten * {p_mul};
+");
+        out += "        diff_acc += lm8_c10(opt_lights[k].col.x) * (max(dot_ln, 0.0) * pa);
+";
+        out += "        diff_acc += lm8_c10(cy) * pa;
+";
+        if spec_ch != 0 {
+            out += &format!("        {sa_ty} sa = atten * {s_mul};
+");
+            if want_sp0 {
+                out += &format!("        spec_acc += {} * (lm8_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * sa);
+", unpack_spec("opt_lights[k].col.z"));
+            }
+            if want_sp1 {
+                out += "        float s_nh = dot_nv + dot_ln;
+";
+                out += "        float rr_thr = float(light_opt_meta.y >> 16u) * (1.0 / 65535.0);
+";
+                out += "        if (s_nh > 0.0 || rr_thr == 0.0) {
+";
+                out += "            float h2 = max(2.0 + 2.0 * dot_vl, 1e-12);
+";
+                out += "            if (s_nh * s_nh >= h2 * rr_thr) {
+";
+                out += "                float nh = max(s_nh, 0.0) * inversesqrt(h2);
+";
+                out += &format!("                spec_acc += {} * (lm8_lut_u(nh, 6.5 / 30.0, REFLECT_RED) * sa);
+", unpack_spec("opt_lights[k].col.w"));
+                out += "            }
+";
+                out += "        }
+";
+            }
+        }
+    } else {
+        out += "        diff_acc += lm8_c10(opt_lights[k].col.x) * (max(dot_ln, 0.0) * atten);
+";
+        out += "        diff_acc += lm8_c10(opt_lights[k].col.y) * atten;
+";
+        if spec_ch != 0 {
+            if want_sp0 {
+                out += &format!("        spec_acc += {} * (lm8_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * atten);
+", unpack_spec("opt_lights[k].col.z"));
+            }
+            if want_sp1 {
+                out += "        float s_nh = dot_nv + dot_ln;
+";
+                out += "        float rr_thr = float(light_opt_meta.y >> 16u) * (1.0 / 65535.0);
+";
+                out += "        if (s_nh > 0.0 || rr_thr == 0.0) {
+";
+                out += "            float h2 = max(2.0 + 2.0 * dot_vl, 1e-12);
+";
+                out += "            if (s_nh * s_nh >= h2 * rr_thr) {
+";
+                out += "                float nh = max(s_nh, 0.0) * inversesqrt(h2);
+";
+                out += &format!("                spec_acc += {} * (lm8_lut_u(nh, 6.5 / 30.0, REFLECT_RED) * atten);
+", unpack_spec("opt_lights[k].col.w"));
+                out += "            }
+";
+                out += "        }
+";
+            }
+        }
+    }
+    out += "    }
+";
+    let shadow_alpha_unit = (has_shadow && (shadow & 0x800 != 0) && fresnel_primary && (shadow_pri || shadow_sec)).then_some((shadow >> 4) & 3);
+    let (diff_a, late_shadow_a) = match shadow_alpha_unit {
+        Some(u) if any_shadow_rgb => (format!("quantize(textures{u}.a)"), None),
+        Some(u) => ("1.0".to_owned(), Some(u)),
+        None => ("1.0".to_owned(), None),
+    };
+    out += &format!("    fragment_primary = vec4(floor(clamp(diff_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), {diff_a});
+");
+    match spec_ch {
+        0 => out += "    fragment_secondary = vec4(0.0, 0.0, 0.0, 1.0);
+",
+        1 => out += "    fragment_secondary = vec4(floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 0.0, 0.0, 1.0);
+",
+        2 => out += "    fragment_secondary = vec4(0.0, floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 0.0, 1.0);
+",
+        4 => out += "    fragment_secondary = vec4(0.0, 0.0, floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 1.0);
+",
+        3 => out += "    fragment_secondary = vec4(floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 0.0, 1.0);
+",
+        _ => out += "    fragment_secondary = vec4(floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 1.0);
+",
+    }
+    out += "    }
+";
+    (out, late_shadow_a)
 }
 
 pub(super) fn lighting_source(shape: &[u32]) -> String {
@@ -920,8 +1421,22 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     // what the program can't reach, left out before the driver reads it:
     // folding a constant away still costs the driver as much as the code
     let stages = if dynamic { String::new() } else { combiner_source(constants) };
-    let lights = if constants[26] != 0 && stages.contains("fragment_") { lighting_source(lighting) } else { String::new() };
-    let read = (0..4).filter(|n| [&stages, &lights].iter().any(|text| text.contains(&format!("textures{n}")))).fold(0, |set, n| set | 1 << n);
+    let (lights, compact_lit, late_shadow_a) = if constants[26] != 0 && stages.contains("fragment_") && !lighting.is_empty() {
+        let mode = (if constants[26] & 4 != 0 { 2 } else if constants[26] & 2 != 0 { 1 } else { 0 }) | (constants[26] & 56);
+        if (mode & 3) >= 2 && can_compact_loop(lighting) {
+            let sec_mask = combiner_secondary_mask(constants) & 7;
+            let eff_sec = if (mode & 32) != 0 { sec_mask & !1 } else { sec_mask };
+            let (code, late_a) = lighting_source_compact(lighting, eff_sec, (mode & 8) != 0, (mode & 16) != 0);
+            (code, true, late_a)
+        } else {
+            (lighting_source(lighting), false, None)
+        }
+    } else {
+        (String::new(), false, None)
+    };
+    let read = (0..4).filter(|n| {
+        late_shadow_a == Some(*n) || [&stages, &lights].iter().any(|text| text.contains(&format!("textures{n}")))
+    }).fold(0, |set, n| set | 1 << n);
     let unit = |n: u32| dynamic || config & read & 1 << n != 0;
     let (lit, proctex, fog) = (if dynamic { constants[26] != 0 } else { !lights.is_empty() }, config & 0x400 != 0 && (dynamic || read & 8 != 0), dynamic || constants[24] & 7 == 5);
     let pairs = dynamic && crate::fast_with(crate::speedup::HALF) && !vulkan() && programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali"));
@@ -952,7 +1467,12 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
             continue;
         }
         match piece {
-            Piece::Text(text) => out += text,
+            Piece::Text(text) => {
+                if compact_lit && text.contains("void main() {") {
+                    out += &touched_up(COMPACT_LIGHT_HELPERS.to_owned());
+                }
+                out += text;
+            }
             // only the bits it reads there, so equal programs have equal texts
             Piece::Constant(id, name) => {
                 let bits = match id {
@@ -973,8 +1493,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
                 };
             }
             Piece::Combination => {
-                let mut text = String::from("    vec4 primary = clamp(in_color, 0.0, 1.0);\n");
-                text += &texture_source(config, read);
+                let mut text = String::new();
                 // without fragment lighting both are zero: Xenoblade's glow
                 // blends towards red by the primary one
                 for name in ["fragment_primary", "fragment_secondary"] {
@@ -982,7 +1501,18 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
                         text += &format!("    vec4 {name} = vec4(0.0);\n");
                     }
                 }
-                text += &lights;
+                let late_tex = compact_lit && !(0..4).any(|n| lights.contains(&format!("textures{n}")));
+                if late_tex {
+                    text += &lights;
+                    text += &texture_source(config, read);
+                    if let Some(u) = late_shadow_a {
+                        text += &format!("    fragment_primary.a = quantize(textures{u}.a);\n");
+                    }
+                } else {
+                    text += &texture_source(config, read);
+                    text += &lights;
+                }
+                text += "    vec4 primary = clamp(in_color, 0.0, 1.0);\n";
                 text += &stages;
                 out += &touched_up(text);
             }
@@ -1260,6 +1790,22 @@ pub(super) fn vulkan_glsl(gl: &str) -> String {
     }
     // naga drops calls after a return in the same block and then fails them
     let gl = gl.replace("shadow_write(uint(color.g));\n    return;", "shadow_write(uint(color.g));\n    if (gl_FragCoord.x >= 0.0) {\n        return;\n    }");
+    let gl = if gl.contains("float lm8_lut_u(") {
+        gl.replace(
+            "layout(std430, binding = 4) readonly buffer Tables {",
+            "layout(set = 0, binding = 11) uniform texture2D tables_tex_t;\nlayout(set = 0, binding = 23) uniform sampler tables_tex_s;\nlayout(std430, binding = 4) readonly buffer Tables {",
+        )
+        .replace(
+            "float lm8_lut_u(float x, float row_v, uint tbl) {\n    float e = clamp(floor(x * 256.0), 0.0, 255.0);\n    return lookup(tbl, uint(e), x * 256.0 - e);\n}",
+            "float lm8_lut_u(float x, float row_v, uint tbl) {\n    return textureLod(sampler2D(tables_tex_t, tables_tex_s), vec2(clamp(x, 0.0, 1.0) * (256.0 / 257.0) + (0.5 / 257.0), row_v), 0.0).x;\n}",
+        )
+        .replace(
+            "float lm8_lut_s(float x, float row_v, uint tbl) {\n    float e = clamp(floor(x * 128.0), -128.0, 127.0);\n    return lookup(tbl, uint(int(e)) & 0xFFu, x * 128.0 - e);\n}",
+            "float lm8_lut_s(float x, float row_v, uint tbl) {\n    return textureLod(sampler2D(tables_tex_t, tables_tex_s), vec2(clamp(x, -1.0, 1.0) * (128.0 / 257.0) + (128.5 / 257.0), row_v), 0.0).x;\n}",
+        )
+    } else {
+        gl
+    };
     let gl = if vulkan::GL_DEPTH.load(std::sync::atomic::Ordering::Relaxed) { gl } else { gl.replace("-2.0 * position.z - position.w, position.w)", "-position.z, position.w)").replace("(depth * 2.0 - 1.0) * position.w, position.w)", "depth * position.w, position.w)") };
     let raw = !vulkan::SCALED.load(std::sync::atomic::Ordering::Relaxed);
     let mut inputs = Vec::new();

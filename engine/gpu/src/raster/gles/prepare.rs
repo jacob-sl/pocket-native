@@ -155,6 +155,17 @@ impl Gles {
                 None => continue,
             };
             let Some((mut constants, writes_depth, mut lighting)) = setup(fields) else { continue };
+            if constants[26] != 0 && !lighting.is_empty() {
+                let sec_mask = super::sources::combiner_secondary_mask(&constants) & 7;
+                let mut bits = 6 | 8;
+                if (sec_mask & 2) == 0 {
+                    bits |= 16;
+                }
+                if (sec_mask & 1) != 0 {
+                    bits |= 32;
+                }
+                constants[26] |= bits;
+            }
             if !self.noted.insert((constants, writes_depth, lighting.clone(), vertex)) {
                 kept.pop();
                 repeated += 1;

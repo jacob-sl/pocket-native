@@ -186,6 +186,69 @@ impl Clock {
     }
 }
 
+struct PendingCopy {
+    dst: NonZeroU32,
+    src: NonZeroU32,
+    framebuffer: vk::Framebuffer,
+    extent: (u32, u32),
+    pass_dc: vk::RenderPass,
+    pass_ld: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    nearest: vk::Sampler,
+    src_sampled: vk::ImageView,
+    src_stencil: vk::ImageView,
+    separate_stencil: bool,
+    bytes: Vec<u8>,
+    area: [i32; 4],
+}
+
+fn rect_covered_by(target: [i32; 4], later: &[PendingCopy]) -> bool {
+    let [tx, ty, tw, th] = target;
+    let (tx1, ty1) = (tx + tw, ty + th);
+    if later.iter().any(|c| {
+        let [x, y, w, h] = c.area;
+        x <= tx && y <= ty && x + w >= tx1 && y + h >= ty1
+    }) {
+        return true;
+    }
+    let mut h_strips: Vec<(i32, i32)> = later
+        .iter()
+        .filter(|c| c.area[1] <= ty && c.area[1] + c.area[3] >= ty1)
+        .map(|c| (c.area[0], c.area[0] + c.area[2]))
+        .collect();
+    if !h_strips.is_empty() {
+        h_strips.sort_unstable();
+        let mut cov = tx;
+        for (a, b) in h_strips {
+            if a <= cov && b > cov {
+                cov = b;
+                if cov >= tx1 {
+                    return true;
+                }
+            }
+        }
+    }
+    let mut v_strips: Vec<(i32, i32)> = later
+        .iter()
+        .filter(|c| c.area[0] <= tx && c.area[0] + c.area[2] >= tx1)
+        .map(|c| (c.area[1], c.area[1] + c.area[3]))
+        .collect();
+    if !v_strips.is_empty() {
+        v_strips.sort_unstable();
+        let mut cov = ty;
+        for (a, b) in v_strips {
+            if a <= cov && b > cov {
+                cov = b;
+                if cov >= ty1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 struct Recorder {
     pool: vk::CommandPool,
     clock: Option<Clock>,
@@ -204,6 +267,8 @@ struct Recorder {
     pass_depth_ro: bool,
     pass_promoted: Option<(NonZeroU32, NonZeroU32)>,
     pass_used_depth: bool,
+    pass_had_shadow: bool,
+    pending_copies: Vec<PendingCopy>,
     pipeline: vk::Pipeline,
     cache: Cache,
     /// draws and dispatches recorded since the last submit
@@ -335,6 +400,7 @@ struct Cache {
     cull: Option<u32>,
     images: [Option<(vk::ImageView, vk::Sampler)>; 7],
     shadow: Option<vk::ImageView>,
+    tables_tex: Option<vk::ImageView>,
     buffers: [Option<(vk::Buffer, u64, u64)>; 3],
     vertices: [Option<(vk::Buffer, u64, u64)>; 16],
     index: Option<(vk::Buffer, bool)>,
@@ -347,7 +413,7 @@ impl Recorder {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(device.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.device.create_command_pool(&info, None) }.map_err(vk_error("create a command pool"))?;
         let clock = if device.caps.sync_files { device.sync_semaphore().ok().map(|semaphore| Clock { spare: vec![semaphore], free: 0 }) } else { None };
-        let mut recorder = Recorder { pool, clock, timed: VecDeque::new(), command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0 };
+        let mut recorder = Recorder { pool, clock, timed: VecDeque::new(), command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pass_had_shadow: false, pending_copies: Vec::new(), pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0 };
         recorder.begin(device)?;
         Ok(recorder)
     }
@@ -368,18 +434,107 @@ impl Recorder {
         Ok(())
     }
 
-    fn end_pass(&mut self, device: &Device) -> Option<(NonZeroU32, NonZeroU32)> {
+    fn flush_copies(&mut self, device: &Device) {
+        if self.pending_copies.is_empty() {
+            return;
+        }
+        if self.pass.is_some() {
+            self.end_3d_pass(device);
+        }
+        let Some(push) = device.push.as_ref() else {
+            self.pending_copies.clear();
+            return;
+        };
+        let raw = std::mem::take(&mut self.pending_copies);
+        let mut live = Vec::with_capacity(raw.len());
+        for i in 0..raw.len() {
+            if !rect_covered_by(raw[i].area, &raw[i + 1..]) {
+                live.push(&raw[i]);
+            }
+        }
+        if live.is_empty() {
+            return;
+        }
+        let first = live[0];
+        let (framebuffer, extent, pass_dc, pass_ld) = (first.framebuffer, first.extent, first.pass_dc, first.pass_ld);
+        let mut ux0 = i32::MAX;
+        let mut uy0 = i32::MAX;
+        let mut ux1 = i32::MIN;
+        let mut uy1 = i32::MIN;
+        for c in &live {
+            ux0 = ux0.min(c.area[0]);
+            uy0 = uy0.min(c.area[1]);
+            ux1 = ux1.max(c.area[0] + c.area[2]);
+            uy1 = uy1.max(c.area[1] + c.area[3]);
+        }
+        let uw = (ux1 - ux0).max(0);
+        let uh = (uy1 - uy0).max(0);
+        if uw == 0 || uh == 0 {
+            return;
+        }
+        let whole_tiles = (ux0 & 15) == 0 && (uy0 & 15) == 0
+            && ((uw & 15) == 0 || ux1 as u32 >= extent.0)
+            && ((uh & 15) == 0 || uy1 as u32 >= extent.1);
+        let union_rect = [ux0, uy0, uw, uh];
+        let live_owned: Vec<PendingCopy> = live.iter().map(|c| PendingCopy {
+            dst: c.dst, src: c.src, framebuffer: c.framebuffer, extent: c.extent,
+            pass_dc: c.pass_dc, pass_ld: c.pass_ld, layout: c.layout, pipeline: c.pipeline,
+            nearest: c.nearest, src_sampled: c.src_sampled, src_stencil: c.src_stencil,
+            separate_stencil: c.separate_stencil, bytes: Vec::new(), area: c.area,
+        }).collect();
+        let fully_covered = rect_covered_by(union_rect, &live_owned);
+        let pass = if whole_tiles && fully_covered { pass_dc } else { pass_ld };
+        let render_area = vk::Rect2D { offset: vk::Offset2D { x: ux0, y: uy0 }, extent: vk::Extent2D { width: uw as u32, height: uh as u32 } };
+        let begin = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(render_area);
+        let command = self.command;
+        unsafe {
+            let d = &device.device;
+            d.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
+            d.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.0 as f32, height: extent.1 as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            let mut bound_pipe = vk::Pipeline::null();
+            for c in &live {
+                if c.pipeline != bound_pipe {
+                    d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, c.pipeline);
+                    bound_pipe = c.pipeline;
+                }
+                let sc = vk::Rect2D { offset: vk::Offset2D { x: c.area[0], y: c.area[1] }, extent: vk::Extent2D { width: c.area[2] as u32, height: c.area[3] as u32 } };
+                d.cmd_set_scissor(command, 0, &[sc]);
+                let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+                let infos = [info(c.src_sampled), info(c.src_stencil), [vk::DescriptorImageInfo::default().sampler(c.nearest)]];
+                let types = [vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER];
+                let used: &[usize] = if c.separate_stencil { &[0, 1, 2] } else { &[0, 2] };
+                let writes: Vec<_> = used.iter().map(|&n| vk::WriteDescriptorSet::default().dst_binding(n as u32 + 2).descriptor_type(types[n]).image_info(&infos[n])).collect();
+                push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, c.layout, 0, &writes);
+                d.cmd_push_constants(command, c.layout, vulkan::COPIES, 0, &c.bytes);
+                d.cmd_draw(command, 3, 1, 0, 0);
+            }
+            d.cmd_end_render_pass(command);
+        }
+        (self.pipeline, self.cache) = (vk::Pipeline::null(), Cache::default());
+    }
+
+    fn end_3d_pass(&mut self, device: &Device) -> Option<(NonZeroU32, NonZeroU32)> {
         if self.pass.take().is_some() {
             self.pass_depth_ro = false;
             let wasted = self.pass_promoted.take().filter(|_| !self.pass_used_depth);
             self.pass_used_depth = false;
             unsafe { device.device.cmd_end_render_pass(self.command) };
+            if self.pass_had_shadow {
+                self.pass_had_shadow = false;
+                device.barrier(self.command);
+            }
             wasted
         } else {
             self.pass_promoted = None;
             self.pass_used_depth = false;
             None
         }
+    }
+
+    fn end_pass(&mut self, device: &Device) -> Option<(NonZeroU32, NonZeroU32)> {
+        let wasted = self.end_3d_pass(device);
+        self.flush_copies(device);
+        wasted
     }
 
     fn submit(&mut self, device: &Device) -> Result<(), String> {
@@ -567,7 +722,7 @@ pub(super) struct VkExec {
     resident: VkResident,
     /// render passes by their base, the load op of color and depth (0 load, 1
     /// clear, 2 don't care) and whether depth is only read.
-    clearing: HashMap<(vk::RenderPass, [u8; 2], bool), vk::RenderPass>,
+    clearing: HashMap<(vk::RenderPass, [u8; 2], u8), vk::RenderPass>,
     /// Most recent depth texture paired with a given color texture.
     partner_depth: HashMap<NonZeroU32, NonZeroU32>,
     /// Color textures whose last non-clearing pass ran without depth.
@@ -594,6 +749,10 @@ pub(super) struct VkExec {
     indices: VkRing,
     tables: VkRing,
     tables_at: usize,
+    tables_tex_default: Option<Image>,
+    tables_tex: vk::ImageView,
+    table_images: rustc_hash::FxHashMap<u64, Image>,
+    last_tables: Option<(u64, std::sync::Arc<[u8]>)>,
     last_uniforms: Option<(u64, u64, usize)>,
     last_shading: Option<(u64, u64, usize)>,
     table_sets: rustc_hash::FxHashMap<u64, (u64, usize)>,
@@ -601,6 +760,10 @@ pub(super) struct VkExec {
     current: [[f32; 4]; 16],
     current_at: [Option<(u64, usize)>; 16],
     nearest: vk::Sampler,
+    linear_clamp: vk::Sampler,
+    depth_written_unread: rustc_hash::FxHashSet<NonZeroU32>,
+    depth_unread_streak: rustc_hash::FxHashMap<NonZeroU32, u8>,
+    depth_ever_read: rustc_hash::FxHashSet<NonZeroU32>,
     readback: Option<Buffer>,
     /// buffers of screens read back, for the next
     spare: Vec<Buffer>,
@@ -609,7 +772,7 @@ pub(super) struct VkExec {
     compute_layout: Option<Layout>,
     /// what copies are drawn with: the vertex shader, and a pass that does
     /// not load what the target held where they go
-    painter: Option<(vk::ShaderModule, vk::RenderPass)>,
+    painter: Option<(vk::ShaderModule, vk::RenderPass, vk::RenderPass)>,
     /// display transfers' shaders by scale, flip and formats
     transfers: HashMap<[i32; 5], glow::Program>,
     /// float depth packed into bytes on the GPU, and where, by size
@@ -1000,7 +1163,7 @@ fn spirv(key: u64, stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, S
 
 /// the same for the renderer's own copies and fills, written for Vulkan
 fn helper_spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
-    kept_spirv(source_hash(&["helper", source]), || vulkan::spirv(stage, source))
+    kept_spirv(source_hash(&["helper", source]), || vulkan::spirv(stage, &source))
 }
 
 fn kept_spirv(key: u64, make: impl FnOnce() -> Result<Vec<u32>, String>) -> Result<Vec<u32>, String> {
@@ -1016,8 +1179,86 @@ fn kept_spirv(key: u64, make: impl FnOnce() -> Result<Vec<u32>, String>) -> Resu
 }
 
 /// a program's stages, vertex then fragment, with their keys
-fn stages<'a>(vertex: &'a str, fragment: &'a str) -> [(u64, naga::ShaderStage, &'a str); 2] {
-    [(source_hash(&["vertex", vertex]), naga::ShaderStage::Vertex, vertex), (source_hash(&["fragment", fragment]), naga::ShaderStage::Fragment, fragment)]
+fn trim_stage_pair<'a>(vertex: &'a str, fragment: &'a str) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
+    if !vertex.contains("layout(location = 3) out float out_depth_w;") && !vertex.contains("layout(location = 3) noperspective out float out_depth;") {
+        return (std::borrow::Cow::Borrowed(vertex), std::borrow::Cow::Borrowed(fragment));
+    }
+    let uses = |ident: &str| {
+        fragment.lines().any(|l| {
+            let t = l.trim_start();
+            !t.starts_with("layout(") && !t.starts_with("#define in_depth ") && t.contains(ident)
+        })
+    };
+    let drop_depth = !uses("in_depth") && !uses("in_depth_w");
+    let drop_tc2 = !uses("in_texcoord2");
+    let drop_lit = !uses("in_quaternion");
+    let drop_view = !uses("in_view");
+    let drop_tc01 = !uses("in_texcoords01");
+    if !drop_depth && !drop_tc2 && !drop_lit && !drop_view && !drop_tc01 {
+        return (std::borrow::Cow::Borrowed(vertex), std::borrow::Cow::Borrowed(fragment));
+    }
+    let mut vout = String::with_capacity(vertex.len());
+    for line in vertex.lines() {
+        let trim = line.trim_start();
+        if drop_depth && (trim == "layout(location = 3) out float out_depth_w;"
+            || trim == "layout(location = 6) out float out_w;"
+            || trim == "layout(location = 3) noperspective out float out_depth;"
+            || trim == "invariant out_depth_w;"
+            || trim == "invariant out_w;"
+            || trim.starts_with("out_depth_w = ")
+            || trim.starts_with("out_w = ")
+            || trim.starts_with("out_depth = "))
+        {
+            continue;
+        }
+        if drop_tc2 && (trim == "layout(location = 2) out vec2 out_texcoord2;" || trim.starts_with("out_texcoord2 = ")) {
+            continue;
+        }
+        if drop_lit && (trim == "layout(location = 4) out vec4 out_quaternion;" || trim.starts_with("out_quaternion = ")) {
+            continue;
+        }
+        if drop_view && (trim == "layout(location = 5) out vec4 out_view;" || trim.starts_with("out_view = ")) {
+            continue;
+        }
+        if drop_tc01 && (trim == "layout(location = 1) out vec4 out_texcoords01;" || trim.starts_with("out_texcoords01 = ")) {
+            continue;
+        }
+        vout.push_str(line);
+        vout.push('\n');
+    }
+    let mut fout = String::with_capacity(fragment.len());
+    for line in fragment.lines() {
+        let trim = line.trim_start();
+        if drop_depth && (trim.contains("layout(location = 3) in ")
+            || trim.contains("layout(location = 6) in ")
+            || trim.contains("layout(location = 3) noperspective in ")
+            || trim == "#define in_depth (in_depth_w / in_w)")
+        {
+            continue;
+        }
+        if drop_tc2 && trim.contains("layout(location = 2) in ") {
+            continue;
+        }
+        if drop_lit && trim.contains("layout(location = 4) in ") {
+            continue;
+        }
+        if drop_view && trim.contains("layout(location = 5) in ") {
+            continue;
+        }
+        if drop_tc01 && trim.contains("layout(location = 1) in ") {
+            continue;
+        }
+        fout.push_str(line);
+        fout.push('\n');
+    }
+    (std::borrow::Cow::Owned(vout), std::borrow::Cow::Owned(fout))
+}
+
+fn stages<'a>(vertex: &'a str, fragment: &'a str) -> [(u64, naga::ShaderStage, std::borrow::Cow<'a, str>); 2] {
+    let (v, f) = trim_stage_pair(vertex, fragment);
+    let vkey = source_hash(&["vertex", &v]);
+    let fkey = source_hash(&["fragment", &f]);
+    [(vkey, naga::ShaderStage::Vertex, v), (fkey, naga::ShaderStage::Fragment, f)]
 }
 
 /// how many vertex inputs a program's source takes
@@ -1044,7 +1285,7 @@ impl Maker {
         let mut modules = Vec::with_capacity(2);
         let mut made = Ok(());
         for (key, stage, source) in stages(vertex, fragment) {
-            match spirv(key, stage, source).and_then(|words| self.device.module(&words)) {
+            match spirv(key, stage, &source).and_then(|words| self.device.module(&words)) {
                 Ok(module) => modules.push(module),
                 Err(error) => made = made.and(Err(error)),
             }
@@ -1192,6 +1433,16 @@ impl VkExec {
         let mut tables = VkRing::new(&device, 8 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, storage_align)?;
         let staging = VkRing::new(&device, 8 << 20, vk::BufferUsageFlags::TRANSFER_SRC, 4)?;
         let tables_at = tables.push(&device, &mut recorder, &vec![0; TABLES_SIZE], storage_align)?;
+        let mut tables_tex_default = device.image_with(vk::Format::R16_SFLOAT, (257, 30), vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, 1, false, vk::ComponentMapping::default(), false)?;
+        device.transition(recorder.command, &mut tables_tex_default, vk::ImageLayout::GENERAL);
+        let tables_tex = tables_tex_default.sampled;
+        let lin_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        let linear_clamp = unsafe { device.device.create_sampler(&lin_info, None) }.map_err(vk_error("create a linear sampler"))?;
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::NEAREST)
             .min_filter(vk::Filter::NEAREST)
@@ -1230,6 +1481,10 @@ impl VkExec {
             indices,
             tables,
             tables_at,
+            tables_tex_default: Some(tables_tex_default),
+            tables_tex,
+            table_images: Default::default(),
+            last_tables: None,
             last_uniforms: None,
             last_shading: None,
             table_sets: Default::default(),
@@ -1237,6 +1492,10 @@ impl VkExec {
             current: [[0.0, 0.0, 0.0, 1.0]; 16],
             current_at: [None; 16],
             nearest,
+            linear_clamp,
+            depth_written_unread: Default::default(),
+            depth_unread_streak: Default::default(),
+            depth_ever_read: Default::default(),
             readback: None,
             spare: Vec::new(),
             staging,
@@ -1252,6 +1511,14 @@ impl VkExec {
             scalers: None,
             scratch: None,
         })
+    }
+
+    fn mark_depth_read(&mut self, id: NonZeroU32) {
+        if self.images.get(id).is_some_and(|img| img.sampled != img.view) {
+            self.depth_written_unread.remove(&id);
+            self.depth_unread_streak.remove(&id);
+            self.depth_ever_read.insert(id);
+        }
     }
 
     /// the longest side the device takes for an image, a framebuffer and
@@ -1650,11 +1917,13 @@ impl VkExec {
     }
 
     fn paint(&mut self, source: &str) -> Result<Paint, String> {
-        let (vertex, pass) = match self.painter {
+        let (vertex, pass_dc, _pass_ld) = match self.painter {
             Some(painter) => painter,
             None => {
                 let vertex = self.device.module(&helper_spirv(naga::ShaderStage::Vertex, PAINT_VERTEX_SOURCE)?)?;
-                let painter = (vertex, self.device.pass_loading(Some(vk::Format::R8G8B8A8_UNORM), None, [vk::AttachmentLoadOp::DONT_CARE; 2])?);
+                let pass_dc = self.device.pass_loading(Some(vk::Format::R8G8B8A8_UNORM), None, [vk::AttachmentLoadOp::DONT_CARE; 2])?;
+                let pass_ld = self.device.pass_loading(Some(vk::Format::R8G8B8A8_UNORM), None, [vk::AttachmentLoadOp::LOAD; 2])?;
+                let painter = (vertex, pass_dc, pass_ld);
                 self.painter = Some(painter);
                 painter
             }
@@ -1662,7 +1931,7 @@ impl VkExec {
         let (glsl, constants) = vulkan_compute(source);
         let fragment = self.device.module(&helper_spirv(naga::ShaderStage::Fragment, &glsl)?)?;
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
-        Ok(Paint { fragment, pipeline: self.device.paint_pipeline(layout, pass, vertex, fragment)?, constants })
+        Ok(Paint { fragment, pipeline: self.device.paint_pipeline(layout, pass_dc, vertex, fragment)?, constants })
     }
 
     /// the display transfer shader with what does not change within one
@@ -1806,18 +2075,57 @@ void main() {
     /// x, y, width and height, of images[1].
     pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32), area: [i32; 4]) -> Result<(), String> {
         self.recorder.recorded += 1;
+        self.mark_depth_read(images[0].0);
         for texture in images {
             self.flush_clears(|pending| pending == texture.0);
         }
-        self.recorder.end_pass(&self.device);
+        self.recorder.end_3d_pass(&self.device);
         let program = self.made_for(area, program, values)?;
         if self.computes.get(program.0).ok_or("no such compute shader")?.paint.is_some() {
             let compute = self.computes.get(program.0).unwrap();
             let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
-            if let (Some(paint), Some((_, pass))) = (&compute.paint, self.painter) {
-                return Self::draw_copy(&self.device, &mut self.recorder, &mut self.images, (paint, pass, layout.pipeline, self.nearest), images, values, area);
+            if let (Some(paint), Some((_, pass_dc, pass_ld))) = (&compute.paint, self.painter) {
+                if let Some(first) = self.recorder.pending_copies.first() {
+                    if first.dst != images[1].0 || first.dst == images[0].0 || images[0].0 == images[1].0 {
+                        self.recorder.flush_copies(&self.device);
+                    }
+                }
+                let mut bytes = push_constants(&paint.constants, values)?;
+                if let Some((_, offset, _)) = paint.constants.iter().find(|(name, ..)| name == "paint_first") {
+                    bytes[*offset..offset + 4].copy_from_slice(&(area[1] + area[3] - 1).to_le_bytes());
+                }
+                let target = self.images.get_mut(images[1].0).ok_or("no such image")?;
+                if target.framebuffer == vk::Framebuffer::null() {
+                    target.framebuffer = self.device.framebuffer(pass_dc, &[target.view], target.extent)?;
+                }
+                let (framebuffer, extent) = (target.framebuffer, target.extent);
+                let source = self.images.get(images[0].0).ok_or("no such image")?;
+                let pending = PendingCopy {
+                    dst: images[1].0,
+                    src: images[0].0,
+                    framebuffer,
+                    extent,
+                    pass_dc,
+                    pass_ld,
+                    layout: layout.pipeline,
+                    pipeline: paint.pipeline,
+                    nearest: self.nearest,
+                    src_sampled: source.sampled,
+                    src_stencil: source.stencil,
+                    separate_stencil: source.sampled != source.view,
+                    bytes,
+                    area,
+                };
+                if images[0].0 == images[1].0 {
+                    self.recorder.pending_copies.push(pending);
+                    self.recorder.flush_copies(&self.device);
+                } else {
+                    self.recorder.pending_copies.push(pending);
+                }
+                return Ok(());
             }
         }
+        self.recorder.flush_copies(&self.device);
         if self.images.get(images[0].0).is_some_and(|img| img.sampled == img.view && !img.has_storage) {
             self.ensure_storage(images[0].0)?;
         }
@@ -1876,7 +2184,9 @@ void main() {
             d.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.0 as f32, height: extent.1 as f32, min_depth: 0.0, max_depth: 1.0 }]);
             d.cmd_set_scissor(command, 0, &[area]);
             push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, layout, 0, &writes);
-            d.cmd_push_constants(command, layout, vulkan::COPIES, 0, &bytes);
+            if !bytes.is_empty() {
+                d.cmd_push_constants(command, layout, vulkan::COPIES, 0, &bytes);
+            }
             d.cmd_draw(command, 3, 1, 0, 0);
             d.cmd_end_render_pass(command);
         }
@@ -1889,6 +2199,7 @@ void main() {
     /// blitted when scaled up a whole number of times, else through a compute
     /// shader, as drivers round differently.
     pub(super) fn blit(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 8]]) -> Result<(), String> {
+        self.mark_depth_read(source.0);
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
         self.recorder.end_pass(&self.device);
         let format = self.images.get(source.0).ok_or("no such texture")?.format;
@@ -2001,6 +2312,7 @@ void main() {
 
     /// rectangles of an image copied into another of its format, each from x, y, to x, y, width, height.
     pub(super) fn copy_rects(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]]) -> Result<(), String> {
+        self.mark_depth_read(source.0);
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
         self.recorder.end_pass(&self.device);
         let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
@@ -2028,6 +2340,7 @@ void main() {
     /// rectangles of a colour image copied upside down into another, each
     /// from x, y, to x, y, width, height.
     pub(super) fn flip_rects(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]]) -> Result<(), String> {
+        self.mark_depth_read(source.0);
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
         self.recorder.end_pass(&self.device);
         let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
@@ -2083,6 +2396,12 @@ void main() {
     }
 
     pub(super) fn delete_texture(&mut self, texture: glow::Texture) {
+        if self.recorder.pending_copies.iter().any(|c| c.dst == texture.0 || c.src == texture.0) {
+            self.recorder.flush_copies(&self.device);
+        }
+        self.depth_written_unread.remove(&texture.0);
+        self.depth_unread_streak.remove(&texture.0);
+        self.depth_ever_read.remove(&texture.0);
         self.partner_depth.remove(&texture.0);
         self.partner_depth.retain(|_, d| *d != texture.0);
         self.prev_color_only.remove(&texture.0);
@@ -2120,8 +2439,8 @@ void main() {
     pub(super) fn program(&mut self, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
         let inputs = inputs_of(vertex);
         let [first, second] = stages(vertex, fragment);
-        let vertex = self.module(first)?;
-        let fragment = self.module(second).inspect_err(|_| self.let_go(first.0))?;
+        let vertex = self.module((first.0, first.1, &first.2))?;
+        let fragment = self.module((second.0, second.1, &second.2)).inspect_err(|_| self.let_go(first.0))?;
         let stages = [first.0, second.0];
         Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, stages, inputs, pipelines: Default::default(), name: None })))
     }
@@ -2132,7 +2451,7 @@ void main() {
             *users += 1;
             return Ok(*module);
         }
-        let words = spirv(key, stage, source)?;
+        let words = spirv(key, stage, &source)?;
         let module = self.device.module(&words)?;
         self.modules.insert(key, (module, 1));
         Ok(module)
@@ -2149,6 +2468,19 @@ void main() {
     }
 
     pub(super) fn clear(&mut self, texture: glow::Texture, kind: Kind, pixel: &[u8]) {
+        if !self.recorder.pending_copies.is_empty() {
+            if self.recorder.pending_copies[0].dst == texture.0 {
+                self.recorder.pending_copies.clear();
+            } else if self.recorder.pending_copies.iter().any(|c| c.src == texture.0) {
+                self.recorder.flush_copies(&self.device);
+            }
+        }
+        if matches!(kind, Kind::Depth(_)) {
+            if self.depth_written_unread.remove(&texture.0) && !self.depth_ever_read.contains(&texture.0) {
+                let st = self.depth_unread_streak.entry(texture.0).or_insert(0);
+                *st = st.saturating_add(1);
+            }
+        }
         self.clears.retain(|(old, ..)| *old != texture.0);
         self.clears.push((texture.0, kind, pixel.to_vec()));
     }
@@ -2193,6 +2525,26 @@ void main() {
         self.device.caps.planes
     }
 
+    fn plane_copy_program(&mut self) -> Result<glow::Program, String> {
+        const KEY: [i32; 5] = [0, 0, -4, 0, 0];
+        if let Some(&program) = self.transfers.get(&KEY) {
+            return Ok(program);
+        }
+        let fragment = String::from(r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(location = 0) out vec4 painted;
+layout(binding = 2) uniform highp texture2D source;
+layout(binding = 4) uniform sampler nearest;
+void main() {
+    painted = texelFetch(sampler2D(source, nearest), ivec2(gl_FragCoord.xy), 0);
+}
+"#);
+        let program = self.compute_with_fragment(COPY_COMPUTE_SOURCE, Some(fragment))?;
+        self.transfers.insert(KEY, program);
+        Ok(program)
+    }
+
     /// a screen drawn into a display buffer's image of its size, what that
     /// held before let go of.
     pub(super) fn draw_plane(&mut self, texture: glow::Texture, plane: glow::Texture) -> Result<Read, String> {
@@ -2205,15 +2557,41 @@ void main() {
             self.device.transition(command, image, vk::ImageLayout::GENERAL);
         }
         let [Some(from), Some(to)] = [texture, plane].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
-        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-        let corners = [vk::Offset3D::default(), vk::Offset3D { x: to.extent.0 as i32, y: to.extent.1 as i32, z: 1 }];
-        let region = vk::ImageBlit::default().src_subresource(layers).src_offsets(corners).dst_subresource(layers).dst_offsets(corners);
-        unsafe {
+        let (from_img, to_img, extent) = (from.image, to.image, to.extent);
+        let can_paint = self.device.paints
+            && from.format == vk::Format::R8G8B8A8_UNORM
+            && to.format == vk::Format::R8G8B8A8_UNORM
+            && from.extent == to.extent;
+        let mut painted = false;
+        if can_paint {
+            let program = self.plane_copy_program()?;
+            if let (Some(paint), Some((_, pass_dc, _)), Some(layout)) = (
+                self.computes.get(program.0).and_then(|c| c.paint.as_ref()),
+                self.painter,
+                self.compute_layout.as_ref(),
+            ) {
+                self.device.barrier(command);
+                Self::draw_copy(
+                    &self.device,
+                    &mut self.recorder,
+                    &mut self.images,
+                    (paint, pass_dc, layout.pipeline, self.nearest),
+                    [texture, plane],
+                    &[],
+                    [0, 0, extent.0 as i32, extent.1 as i32],
+                )?;
+                self.device.barrier(command);
+                painted = true;
+            }
+        }
+        if !painted {
+            let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            let corners = [vk::Offset3D::default(), vk::Offset3D { x: extent.0 as i32, y: extent.1 as i32, z: 1 }];
+            let region = vk::ImageBlit::default().src_subresource(layers).src_offsets(corners).dst_subresource(layers).dst_offsets(corners);
             self.device.barrier(command);
-            self.device.device.cmd_blit_image(command, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &[region], vk::Filter::NEAREST);
+            unsafe { self.device.device.cmd_blit_image(command, from_img, vk::ImageLayout::GENERAL, to_img, vk::ImageLayout::GENERAL, &[region], vk::Filter::NEAREST) };
             self.device.barrier(command);
         }
-        let extent = to.extent;
         (self.recorder.pipeline, self.recorder.cache) = (vk::Pipeline::null(), Cache::default());
         self.recorder.recorded += 1;
         Ok(Read { staging: None, extent, serial: self.recorder.serial })
@@ -2416,12 +2794,14 @@ void main() {
 
     /// a depth texture as GL's read_depth gives it: d24 | stencil << 24, little-endian words.
     pub(super) fn read_depth(&mut self, texture: glow::Texture) -> Result<Vec<u8>, String> {
+        self.mark_depth_read(texture.0);
         let extent = self.images.get(texture.0).ok_or("no such texture")?.extent;
         self.read_depth_rect(texture, (0, 0, extent.0, extent.1))
     }
 
     /// a rectangle of a depth texture packed as d24 | stencil << 24, little-endian words.
     pub(super) fn read_depth_rect(&mut self, texture: glow::Texture, rect: (u32, u32, u32, u32)) -> Result<Vec<u8>, String> {
+        self.mark_depth_read(texture.0);
         let image = self.images.get(texture.0).ok_or("no such texture")?;
         let (float, extent) = (image.format == vk::Format::D32_SFLOAT_S8_UINT, image.extent);
         // floats rounded to 24 bits a pixel at a time are slow on the CPU
@@ -2631,6 +3011,7 @@ void main() {
         }
         let device = &self.device;
         if let Some((id, bytes)) = &job.tables {
+            self.last_tables = Some((*id, bytes.clone()));
             match self.table_sets.get(id).filter(|&&(laps, at)| self.tables.holds(laps, at)) {
                 Some(&(_, at)) => self.tables_at = at,
                 None => {
@@ -2641,6 +3022,75 @@ void main() {
                     self.table_sets.insert(*id, (self.tables.laps, at));
                     self.tables_at = at;
                 }
+            }
+        }
+        if let Some((id, bytes)) = self.last_tables.as_ref() {
+            if let Some(img) = self.table_images.get(id) {
+                self.tables_tex = img.sampled;
+            } else {
+                self.recorder.end_pass(device);
+                let mut img = device.image_with(vk::Format::R16_SFLOAT, (257, 30), vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, 1, false, vk::ComponentMapping::default(), false)?;
+                let command = self.recorder.command;
+                device.transition(command, &mut img, vk::ImageLayout::GENERAL);
+                let read_pair = |row: usize, col: usize| -> (f32, f32) {
+                    let off = (row * 256 + col) * 8;
+                    if off + 8 <= bytes.len() {
+                        let v = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                        let step = f32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+                        (v, step)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                };
+                let mut packed = Vec::with_capacity(257 * 30 * 2);
+                for row in 0..30usize {
+                    let signed_src = match row {
+                        2 => Some(0usize),
+                        7 => Some(6usize),
+                        24 => Some(1usize),
+                        25 => Some(3usize),
+                        26 => Some(4usize),
+                        27 => Some(5usize),
+                        _ => None,
+                    };
+                    if let Some(src_row) = signed_src {
+                        for col in 0..256usize {
+                            let (v, _) = read_pair(src_row, (col + 128) & 255);
+                            packed.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                        }
+                        let (v, s) = read_pair(src_row, 127);
+                        packed.extend_from_slice(&f32_to_f16(v + s).to_le_bytes());
+                    } else if row < 24 {
+                        for col in 0..256usize {
+                            let (v, _) = read_pair(row, col);
+                            packed.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                        }
+                        let (v, s) = read_pair(row, 255);
+                        packed.extend_from_slice(&f32_to_f16(v + s).to_le_bytes());
+                    } else {
+                        packed.resize(packed.len() + 257 * 2, 0);
+                    }
+                }
+                let offset = self.staging.push(device, &mut self.recorder, &packed, 4)?;
+                let subresource = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(offset as u64)
+                    .image_subresource(subresource)
+                    .image_extent(vk::Extent3D { width: 257, height: 30, depth: 1 });
+                unsafe {
+                    device.barrier(command);
+                    device.device.cmd_copy_buffer_to_image(command, self.staging.buffer.buffer, img.image, vk::ImageLayout::GENERAL, &[region]);
+                    device.copied(command);
+                }
+                if self.table_images.len() >= 128 {
+                    let serial = self.recorder.serial;
+                    for (_, old) in self.table_images.drain() {
+                        self.recorder.doomed.push_back((serial, Doomed::Image(old)));
+                    }
+                }
+                let view = img.sampled;
+                self.table_images.insert(*id, img);
+                self.tables_tex = view;
             }
         }
         let draw_at = match self.last_uniforms.filter(|&(hash, laps, at)| hash == job.uniforms_hash && self.uniforms.holds(laps, at)) {
@@ -2888,6 +3338,7 @@ void main() {
             || area_miss
             || depth_upgrade
             || has_pending_clear
+            || (self.recorder.pass_had_shadow && job.shadow.is_none())
         {
             if let Some(wasted) = self.recorder.end_pass(&self.device) {
                 self.ban_promotion(wasted);
@@ -2907,6 +3358,9 @@ void main() {
         let push = device.push.as_ref().ok_or("no push descriptors")?;
         let command = self.recorder.command;
         let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
+        if self.recorder.pass.is_none() && !self.recorder.pending_copies.is_empty() {
+            self.recorder.flush_copies(&self.device);
+        }
         if self.recorder.pass.is_none() {
             // what is cleared first need not be loaded
             let mut values = [vk::ClearValue::default(); 2];
@@ -2963,9 +3417,34 @@ void main() {
                 if cleared[0] { 1u8 } else if want_dc { 2u8 } else { 0u8 },
                 if cleared[1] { 1u8 } else { 0u8 },
             ];
+            for tex in sampled() {
+                if self.images.get(tex).is_some_and(|img| img.sampled != img.view) {
+                    self.depth_written_unread.remove(&tex);
+                    self.depth_unread_streak.remove(&tex);
+                    self.depth_ever_read.insert(tex);
+                }
+            }
+            if let Some(d) = depth {
+                if !cleared[1] && self.images.get(d).is_some_and(|img| img.sampled != img.view) {
+                    self.depth_written_unread.remove(&d);
+                    self.depth_unread_streak.remove(&d);
+                    self.depth_ever_read.insert(d);
+                }
+            }
             let depth_ro = device.caps.store_op_none && depth.is_some() && !cleared[1] && !writes_ds && !self.no_depth_ro.contains(&(color, depth));
-            let pass = match ((load_key, depth_ro), self.clearing.get(&(pass, load_key, depth_ro))) {
-                (([0, 0], false), _) => pass,
+            let depth_dc = depth.is_some_and(|d| {
+                cleared[1]
+                    && !self.depth_ever_read.contains(&d)
+                    && self.depth_unread_streak.get(&d).copied().unwrap_or(0) >= 2
+            });
+            let depth_store: u8 = if depth_ro { 1 } else if depth_dc { 2 } else { 0 };
+            if let Some(d) = depth {
+                if writes_ds || cleared[1] {
+                    self.depth_written_unread.insert(d);
+                }
+            }
+            let pass = match ((load_key, depth_store), self.clearing.get(&(pass, load_key, depth_store))) {
+                (([0, 0], 0), _) => pass,
                 (_, Some(&pass)) => pass,
                 _ => {
                     let formats = self.passes.iter().find(|(_, known)| **known == pass).map(|(formats, _)| *formats).ok_or("a pass of no formats")?;
@@ -2976,10 +3455,14 @@ void main() {
                     });
                     let stores = [
                         vk::AttachmentStoreOp::STORE,
-                        if depth_ro { vk::AttachmentStoreOp::NONE } else { vk::AttachmentStoreOp::STORE },
+                        match depth_store {
+                            1 => vk::AttachmentStoreOp::NONE,
+                            2 => vk::AttachmentStoreOp::DONT_CARE,
+                            _ => vk::AttachmentStoreOp::STORE,
+                        },
                     ];
                     let made = device.pass_with_ops(formats.0, formats.1, loads, stores)?;
-                    self.clearing.insert((pass, load_key, depth_ro), made);
+                    self.clearing.insert((pass, load_key, depth_store), made);
                     made
                 }
             };
@@ -3064,7 +3547,14 @@ void main() {
                 buffer_info[i] = [vk::DescriptorBufferInfo::default().buffer(buffer).offset(offset).range(size)];
             }
         }
-        let mut writes: [vk::WriteDescriptorSet; 18] = Default::default();
+        let tables_tex_info = (cache.tables_tex != Some(self.tables_tex)).then(|| {
+            cache.tables_tex = Some(self.tables_tex);
+            (
+                [vk::DescriptorImageInfo::default().image_view(self.tables_tex).image_layout(vk::ImageLayout::GENERAL)],
+                [vk::DescriptorImageInfo::default().sampler(self.linear_clamp)],
+            )
+        });
+        let mut writes: [vk::WriteDescriptorSet; 20] = Default::default();
         let mut count = 0;
         for unit in (0..7).filter(|&unit| changed[unit]) {
             writes[count] = vk::WriteDescriptorSet::default().dst_binding(unit as u32).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image_infos[unit].0);
@@ -3074,6 +3564,11 @@ void main() {
         if let Some(info) = &shadow_info {
             writes[count] = vk::WriteDescriptorSet::default().dst_binding(vulkan::SHADOW).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(info);
             count += 1;
+        }
+        if let Some((img_info, smp_info)) = &tables_tex_info {
+            writes[count] = vk::WriteDescriptorSet::default().dst_binding(vulkan::TABLES_TEX).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(img_info);
+            writes[count + 1] = vk::WriteDescriptorSet::default().dst_binding(vulkan::TABLES_TEX_SAMPLER).descriptor_type(vk::DescriptorType::SAMPLER).image_info(smp_info);
+            count += 2;
         }
         for (i, &(binding, kind, ..)) in buffer_infos.iter().enumerate() {
             if buffer_changed[i] {
@@ -3188,7 +3683,7 @@ void main() {
             }
         }
         if job.shadow.is_some() {
-            self.recorder.end_pass(&self.device);
+            self.recorder.pass_had_shadow = true;
         }
         self.recorder.stand_in += job.stand_in;
         if self.recorder.stand_in > super::STAND_IN_PIXELS {
@@ -3210,6 +3705,33 @@ void main() {
             }
         }
         Ok(())
+    }
+}
+
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x7F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (frac | 0x80_0000) >> (1 - e);
+        return sign | (((m + 0x1000) >> 13) as u16);
+    }
+    let rounded = frac + 0x1000;
+    if rounded >= 0x80_0000 {
+        sign | (((e + 1) as u16) << 10)
+    } else {
+        sign | ((e as u16) << 10) | ((rounded >> 13) as u16)
     }
 }
 
@@ -3248,10 +3770,18 @@ impl Drop for VkExec {
                     device.device.destroy_shader_module(paint.fragment, None);
                 }
             }
-            if let Some((vertex, pass)) = self.painter.take() {
+            if let Some((vertex, pass_dc, pass_ld)) = self.painter.take() {
                 device.device.destroy_shader_module(vertex, None);
-                device.device.destroy_render_pass(pass, None);
+                device.device.destroy_render_pass(pass_dc, None);
+                device.device.destroy_render_pass(pass_ld, None);
             }
+            if let Some(img) = self.tables_tex_default.take() {
+                device.destroy_image(img);
+            }
+            for (_, img) in self.table_images.drain() {
+                device.destroy_image(img);
+            }
+            device.device.destroy_sampler(self.linear_clamp, None);
             if let Some(layout) = self.compute_layout.take() {
                 device.device.destroy_pipeline_layout(layout.pipeline, None);
                 device.device.destroy_descriptor_set_layout(layout.set, None);
@@ -3387,7 +3917,7 @@ mod tests {
                     let ref_prog = vk.transfer([-1, 0, w as i32, h as i32], vals).unwrap();
                     let compute = vk.computes.get(ref_prog.0).unwrap();
                     let layout = vk.compute_layout.as_ref().unwrap();
-                    let (paint, (_, pass)) = (compute.paint.as_ref().unwrap(), vk.painter.unwrap());
+                    let (paint, (_, pass, _)) = (compute.paint.as_ref().unwrap(), vk.painter.unwrap());
                     VkExec::draw_copy(&vk.device, &mut vk.recorder, &mut vk.images, (paint, pass, layout.pipeline, vk.nearest), [src, dst_ref], vals, [0, 0, w as i32, h as i32]).unwrap();
                     let (got, _) = vk.picture(dst_dir).unwrap();
                     let (want, _) = vk.picture(dst_ref).unwrap();
@@ -3474,7 +4004,7 @@ mod tests {
 
     fn uniforms() -> Arc<[u32]> {
         let mut words = vec![0u32; UNIFORM_WORDS];
-        let colors = UNIFORM_WORDS - FOG_WORDS - COLOR_WORDS;
+        let colors = UNIFORM_WORDS - OPT_LIGHT_WORDS - FOG_WORDS - COLOR_WORDS;
         for (i, c) in [0.75f32, 0.5, 1.0, 0.8].into_iter().enumerate() {
             words[colors + i] = c.to_bits();
         }
@@ -3824,7 +4354,7 @@ mod tests_support {
 
     pub(super) fn small_draw(framebuffer: glow::Framebuffer, program: glow::Program, blank: glow::Texture, (vertex_array, shaded_array): (glow::VertexArray, glow::VertexArray), i: usize) -> DrawJob {
         let mut words = vec![0u32; UNIFORM_WORDS];
-        words[UNIFORM_WORDS - FOG_WORDS - COLOR_WORDS] = (i as f32 / 3000.0).to_bits();
+        words[UNIFORM_WORDS - OPT_LIGHT_WORDS - FOG_WORDS - COLOR_WORDS] = (i as f32 / 3000.0).to_bits();
         let uniforms: Arc<[u32]> = words.into();
         let shading: Arc<[u32]> = Arc::from([i as u32; 4]);
         let x = (i % 16) as f32 / 8.0 - 1.0;

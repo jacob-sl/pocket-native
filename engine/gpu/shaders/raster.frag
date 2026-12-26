@@ -56,6 +56,17 @@ layout(set = 0, binding = 6) uniform samplerCube cube0;
 layout(binding = 0, r32ui) uniform uimage2D shadow_map;
 #endif
 
+struct OptLight {
+    // xyz = position (or direction if directional), w = dist_bias
+    vec4 pb;
+    // x = r_max_sq, y = dist_scale, z = dist_row_v (<0 if none), w = spot_row_v (<0 if none)
+    vec4 ds;
+    // xyz = spotlight direction, w = spot_min_cos (loaded only after DISTANCE passes)
+    vec4 sp;
+    // exact 10-bit PICA colors: x = diff|dir<<30, y = amb|shadowed<<31, z = spec0, w = spec1
+    uvec4 col;
+};
+
 struct Light {
     vec4 specular0;
     vec4 specular1;
@@ -102,6 +113,9 @@ layout(std140, set = 0, binding = 3) uniform Draw {
     vec4 reference;
     // x, the fog's color
     uvec4 fog;
+    // compacted active lights (4 vec4 contiguous per light) + metadata (x=count, y=hw_lut_ok|rr_min_sq<<16, z=dir_mask|spec_masks, w=spot_nibbles)
+    OptLight opt_lights[8];
+    uvec4 light_opt_meta;
 };
 
 #if WITH_TABLES
@@ -690,13 +704,14 @@ void combine_stage(
 // a shadow map's word keeps a depth in its top 24 bits, the light let
 // through in front of it in its low 8 (alpha): none where the depth is at
 // or in front of z
-float shadow_texel(ivec2 at, highp uint z) {
-    if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, textureSize(texture0, 0)))) {
+float shadow_texel(ivec2 at, ivec2 sz, highp uint z) {
+    if (uint(at.x) >= uint(sz.x) || uint(at.y) >= uint(sz.y)) {
         return 1.0;
     }
-    uvec4 bytes = uvec4(texelFetch(texture0, at, 0) * 255.0 + 0.5);
+    vec4 t = texelFetch(texture0, at, 0);
+    uvec3 bytes = uvec3(t.rgb * 255.0 + 0.5);
     highp uint depth = bytes.r << 16 | bytes.g << 8 | bytes.b;
-    return depth <= z ? 0.0 : float(bytes.a) / 255.0;
+    return depth <= z ? 0.0 : t.a;
 }
 
 // the light at uv, the four texels nearest compared with w's depth and
@@ -707,13 +722,17 @@ float shadow(highp vec2 uv, highp float w) {
     if ((config & 1u) == 0u) {
         uv /= w;
     }
-    highp uint z = uint(max(0, int(min(abs(w), 1.0) * 16777215.0) - int(config & 0xFFFFFEu)));
+    ivec2 sz = textureSize(texture0, 0);
     bool in_place = (TEXTURE_CONFIG & 0x10000u) != 0u;
-    highp vec2 at = vec2(textureSize(texture0, 0)) * vec2(uv.x, in_place ? uv.y : 1.0 - uv.y) - 0.5;
+    highp vec2 at = vec2(sz) * vec2(uv.x, in_place ? uv.y : 1.0 - uv.y) - 0.5;
     highp vec2 low = floor(at);
-    vec2 f = at - low;
     ivec2 i = ivec2(low);
-    return mix(mix(shadow_texel(i, z), shadow_texel(i + ivec2(1, 0), z), f.x), mix(shadow_texel(i + ivec2(0, 1), z), shadow_texel(i + ivec2(1, 1), z), f.x), f.y);
+    if (i.x < -1 || i.y < -1 || i.x >= sz.x || i.y >= sz.y) {
+        return 1.0;
+    }
+    highp uint z = uint(max(0, int(min(abs(w), 1.0) * 16777215.0) - int(config & 0xFFFFFEu)));
+    vec2 f = at - low;
+    return mix(mix(shadow_texel(i, sz, z), shadow_texel(i + ivec2(1, 0), sz, z), f.x), mix(shadow_texel(i + ivec2(0, 1), sz, z), shadow_texel(i + ivec2(1, 1), sz, z), f.x), f.y);
 }
 #endif
 
