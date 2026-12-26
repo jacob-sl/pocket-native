@@ -472,9 +472,7 @@ impl Recorder {
         if uw == 0 || uh == 0 {
             return;
         }
-        let whole_tiles = (ux0 & 15) == 0 && (uy0 & 15) == 0
-            && ((uw & 15) == 0 || ux1 as u32 >= extent.0)
-            && ((uh & 15) == 0 || uy1 as u32 >= extent.1);
+        let whole_tiles = ux0 == 0 && uy0 == 0 && uw as u32 == extent.0 && uh as u32 == extent.1;
         let union_rect = [ux0, uy0, uw, uh];
         let live_owned: Vec<PendingCopy> = live.iter().map(|c| PendingCopy {
             dst: c.dst, src: c.src, framebuffer: c.framebuffer, extent: c.extent,
@@ -975,7 +973,9 @@ fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
         out.push('\n');
     }
     let at = out.find("layout(local_size").or_else(|| out.find("layout(location = 0) out")).and_then(|at| Some(at + out[at..].find('\n')? + 1)).unwrap_or(0);
-    out.insert_str(at, &format!("layout(push_constant) uniform Push {{\n{block}}};\n"));
+    if !block.is_empty() {
+        out.insert_str(at, &format!("layout(push_constant) uniform Push {{\n{block}}};\n"));
+    }
     (out, constants)
 }
 
@@ -3432,11 +3432,7 @@ void main() {
                 }
             }
             let depth_ro = device.caps.store_op_none && depth.is_some() && !cleared[1] && !writes_ds && !self.no_depth_ro.contains(&(color, depth));
-            let depth_dc = depth.is_some_and(|d| {
-                cleared[1]
-                    && !self.depth_ever_read.contains(&d)
-                    && self.depth_unread_streak.get(&d).copied().unwrap_or(0) >= 2
-            });
+            let depth_dc = false;
             let depth_store: u8 = if depth_ro { 1 } else if depth_dc { 2 } else { 0 };
             if let Some(d) = depth {
                 if writes_ds || cleared[1] {
