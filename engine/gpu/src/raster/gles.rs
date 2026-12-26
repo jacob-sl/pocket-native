@@ -8488,6 +8488,9 @@ impl Gles {
             if self.generic || *GENERIC_LIGHTING.get_or_init(|| crate::switch("ZAKURO_GENERIC_LIGHTING", "generic lighting")) {
                 lighting.clear();
             }
+            let base_len = lighting.len();
+            let spot_layout = vulkan() && constants[26] & 68 == 68
+                && sources::specialize_spots(&mut lighting, words[UNIFORM_WORDS - 4], words[UNIFORM_WORDS - 1]);
             // what the manifest keeps of the draw, for a later run to work
             // the program out from again
             let flags = enabled | split << 4 | sources.into_iter().enumerate().map(|(unit, source)| (source as u32) << (8 + unit)).sum::<u32>() | depth_flags << 12 | (writes_depth as u32) << 16 | (draw.lighting.is_some() as u32) << 17;
@@ -8496,9 +8499,27 @@ impl Gles {
             generic = self.generic;
             // a stand-in takes a program of its own only when one was built,
             // its own vertex program comes first and makes it needless
-            let built = match draw.stand_in && !shadow_write {
-                true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
-                false => self.program(&constants, writes_depth, &lighting, vertex, draw.small && !separable() || shadow_write, Some(&inputs)),
+            let built = if spot_layout {
+                let specialized = match draw.stand_in && !shadow_write {
+                    true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
+                    false => self.program(&constants, writes_depth, &lighting, vertex, false, None),
+                };
+                match specialized {
+                    Ok(None) => {
+                        exact = false;
+                        lighting.truncate(base_len);
+                        match draw.stand_in && !shadow_write {
+                            true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
+                            false => self.program(&constants, writes_depth, &lighting, vertex, draw.small && !separable() || shadow_write, Some(&inputs)),
+                        }
+                    }
+                    other => other,
+                }
+            } else {
+                match draw.stand_in && !shadow_write {
+                    true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
+                    false => self.program(&constants, writes_depth, &lighting, vertex, draw.small && !separable() || shadow_write, Some(&inputs)),
+                }
             };
             // a saved one is there in a few milliseconds and worth the wait.
             // one that takes longer is missing from the driver's cache, and so

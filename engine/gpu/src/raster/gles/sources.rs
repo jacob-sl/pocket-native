@@ -609,6 +609,56 @@ pub(super) fn can_compact_loop(shape: &[u32]) -> bool {
     true
 }
 
+/// Extend the program key with the layout *after* inactive lights were
+/// removed. Positions, colours and attenuation remain ordinary uniforms.
+pub(super) fn specialize_spots(shape: &mut Vec<u32>, active: u32, spots: u32) -> bool {
+    if !matches!(active, 6 | 7) || !can_compact_loop(shape) || active > shape[1]
+        || shape.len() != 29 + shape[1] as usize * 2 || shape[26] == 0
+        || !shape[29..].chunks_exact(2).any(|slot| slot[0] & 32 != 0)
+        || (0..active).filter(|&i| (spots >> (4 * i)) & 8 == 0).count() != 4
+    {
+        return false;
+    }
+    shape.extend([active, spots]);
+    true
+}
+
+#[test]
+fn spot_layout_keys_follow_compaction() {
+    let mut shape = vec![0u32; 29];
+    shape[1] = 8;
+    shape[7] = 1 << 8;
+    shape[8..11].copy_from_slice(&[1, 3, 0]);
+    shape[17..20].copy_from_slice(&[1, 0, 1]);
+    shape[26..29].copy_from_slice(&[1, 4, 1]);
+    for i in 0..8 { shape.extend([if i < 4 { 48 } else { 16 }, i]); }
+    let mut keys = std::collections::HashSet::new();
+    for (n, mask) in [(6, 0xffff_0123), (6, 0xfff4_321f), (7, 0xfff4_321f), (7, 0xfff1_324f)] {
+        let mut key = shape.clone();
+        assert!(specialize_spots(&mut key, n, mask));
+        let (src, _) = lighting_source_compact(&key, 0, true, true, true);
+        assert!(!src.contains("while (false)"));
+        assert!(!src.contains("for (uint k"));
+        assert!(!src.contains("break;"));
+        assert!(!src.contains("continue;"));
+        assert!(src.contains(&format!("opt_lights[{}u]", n - 1)));
+        assert!(!src.contains("opt_lights[k]"));
+        assert!(!src.contains("light_opt_meta.w"));
+        assert!(keys.insert(src));
+    }
+    for (n, mask) in [(5, 0xffff_0123), (6, 0xffff_012f), (7, 0xfff0_0123), (8, 0xffff_0123)] {
+        let mut key = shape.clone();
+        assert!(!specialize_spots(&mut key, n, mask));
+        assert_eq!(key, shape);
+    }
+    // An inactive raw light can lack distance attenuation or be directional.
+    shape[31] = 1;
+    assert!(specialize_spots(&mut shape, 6, 0xffff_0123));
+    let (src, _) = lighting_source_compact(&shape, 0, true, true, true);
+    assert!(!src.contains(">> k"));
+    assert!(src.contains("light_opt_meta.z >> 5u"));
+}
+
 pub(super) fn combiner_secondary_mask(constants: &[u32; FRAGMENT_CONSTANTS]) -> u8 {
     if constants[29] != 0 {
         return 7;
@@ -744,207 +794,6 @@ fn lighting_source_compact(shape: &[u32], sec_mask: u8, no_spec0: bool, no_spec1
         out += "    vec3 spec_acc = vec3(0.0);
 ";
     }
-    out += "    uint n = light_opt_meta.x;
-";
-    out += "    for (uint k = 0u; k < n; k++) {
-";
-    out += "        float atten = 1.0;
-";
-    out += "        float dot_ln;
-";
-    if want_sp1 {
-        out += "        float dot_vl;
-";
-    }
-    if any_dir && any_point {
-        out += "        if (((light_opt_meta.z >> k) & 1u) != 0u) {
-";
-        out += "            vec3 lv = opt_lights[k].pb.xyz;
-";
-        if any_spot {
-            out += "            uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;
-";
-            out += "            if (sn < 8u) {
-";
-            out += "                vec4 sp = opt_lights[k].sp;
-";
-            out += "                float sd = dot(lv, sp.xyz);
-";
-            out += "                if (sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w)) { atten = 0.0; } else { atten = lm8_lut_u(max(sd, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT); }
-";
-            out += "            }
-";
-        }
-        out += "            dot_ln = dot(lv, normal);
-";
-        if want_sp1 {
-            out += "            dot_vl = dot(view, lv) * inv_v;
-";
-        }
-        out += "        } else {
-";
-        out += "            vec3 lv = opt_lights[k].pb.xyz + view;
-";
-        out += "            float d2 = dot(lv, lv);
-";
-        if any_dist {
-            out += "            if (d2 >= opt_lights[k].ds.x) continue;
-";
-        }
-        if any_spot {
-            out += "            uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;
-";
-            out += "            float inv_d;
-";
-            out += "            if (sn < 8u) {
-";
-            out += "                vec4 sp = opt_lights[k].sp;
-";
-            out += "                float sd_raw = dot(lv, sp.xyz);
-";
-            out += "                if (sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w)) continue;
-";
-            out += "                inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
-";
-            out += "                atten = lm8_lut_u(max(sd_raw * inv_d, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);
-";
-            out += "                if (atten == 0.0) continue;
-";
-            out += "            } else {
-";
-            out += "                inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
-";
-            out += "            }
-";
-        } else {
-            out += "            float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
-";
-        }
-        out += "            dot_ln = dot(lv, normal) * inv_d;
-";
-        if want_sp1 {
-            out += "            dot_vl = dot(view, lv) * (inv_d * inv_v);
-";
-        }
-        if any_dist {
-            out += "            float dist = d2 * inv_d;
-";
-            out += "            vec2 dyz = opt_lights[k].ds.yz;
-";
-            out += "            if (dyz.y >= 0.0) {
-";
-            out += "                float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);
-";
-            out += "                atten *= lm8_lut_u(place, dyz.y, DISTANCE);
-";
-            out += "            }
-";
-        }
-        out += "        }
-";
-        if any_dist || any_spot {
-            out += "        if (atten == 0.0) continue;
-";
-        }
-    } else if any_dir {
-        out += "        vec3 lv = opt_lights[k].pb.xyz;
-";
-        if any_spot {
-            out += "        uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;
-";
-            out += "        if (sn < 8u) {
-";
-            out += "            vec4 sp = opt_lights[k].sp;
-";
-            out += "            float sd = dot(lv, sp.xyz);
-";
-            out += "            if (sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w)) continue;
-";
-            out += "            atten = lm8_lut_u(max(sd, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);
-";
-            out += "            if (atten == 0.0) continue;
-";
-            out += "        }
-";
-        }
-        out += "        dot_ln = dot(lv, normal);
-";
-        if want_sp1 {
-            out += "        dot_vl = dot(view, lv) * inv_v;
-";
-        }
-    } else {
-        out += "        vec3 lv = opt_lights[k].pb.xyz + view;
-";
-        out += "        float d2 = dot(lv, lv);
-";
-        if any_dist {
-            out += "        if (d2 >= opt_lights[k].ds.x) continue;
-";
-        }
-        if any_spot {
-            out += "        uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;
-";
-            out += "        float inv_d;
-";
-            out += "        if (sn < 8u) {
-";
-            out += "            vec4 sp = opt_lights[k].sp;
-";
-            out += "            float sd_raw = dot(lv, sp.xyz);
-";
-            out += "            if (sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w)) continue;
-";
-            out += "            inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
-";
-            out += "            atten = lm8_lut_u(max(sd_raw * inv_d, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);
-";
-            out += "            if (atten == 0.0) continue;
-";
-            out += "        } else {
-";
-            out += "            inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
-";
-            out += "        }
-";
-        } else {
-            out += "        float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;
-";
-        }
-        out += "        dot_ln = dot(lv, normal) * inv_d;
-";
-        if want_sp1 {
-            out += "        dot_vl = dot(view, lv) * (inv_d * inv_v);
-";
-        }
-        if all_dist {
-            out += "        float dist = d2 * inv_d;
-";
-            out += "        vec2 dyz = opt_lights[k].ds.yz;
-";
-            out += "        float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);
-";
-            out += "        atten *= lm8_lut_u(place, dyz.y, DISTANCE);
-";
-            out += "        if (atten == 0.0) continue;
-";
-        } else if any_dist {
-            out += "        float dist = d2 * inv_d;
-";
-            out += "        vec2 dyz = opt_lights[k].ds.yz;
-";
-            out += "        if (dyz.y >= 0.0) {
-";
-            out += "            float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);
-";
-            out += "            atten *= lm8_lut_u(place, dyz.y, DISTANCE);
-";
-            out += "        }
-";
-            out += "        if (atten == 0.0) continue;
-";
-        }
-    }
     let unpack_rgb = |src_expr: &str| -> String {
         if fast_c8 {
             format!("unpackUnorm4x8({src_expr}).rgb")
@@ -988,75 +837,316 @@ fn lighting_source_compact(shape: &[u32], sec_mask: u8, no_spec0: bool, no_spec1
         3 => "vec2",
         _ => "vec3",
     };
-    if any_shadow_rgb {
-        let p_mul = if shadow_pri { "((cy & 0x80000000u) != 0u ? sh_rgb : vec3(1.0))" } else { "vec3(1.0)" };
-        let s_mul = if shadow_sec { format!("((cy & 0x80000000u) != 0u ? sh_rgb{sh_swiz} : {sh_one})") } else { sh_one.to_owned() };
-        out += "        uint cy = opt_lights[k].col.y;
-";
-        out += &format!("        vec3 pa = atten * {p_mul};
-");
-        out += &format!("        diff_acc += {} * (max(dot_ln, 0.0) * pa);\n", unpack_rgb("opt_lights[k].col.x"));
-        out += &format!("        diff_acc += {} * pa;\n", unpack_rgb("cy"));
-        if spec_ch != 0 {
-            out += &format!("        {sa_ty} sa = atten * {s_mul};
-");
-            if want_sp0 {
-                out += &format!("        spec_acc += {} * (lm8_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * sa);
-", unpack_spec("opt_lights[k].col.z"));
+    let emit_accum = |out: &mut String, idx: &str| {
+        if any_shadow_rgb {
+            let p_mul = if shadow_pri { "((cy & 0x80000000u) != 0u ? sh_rgb : vec3(1.0))" } else { "vec3(1.0)" };
+            let s_mul = if shadow_sec { format!("((cy & 0x80000000u) != 0u ? sh_rgb{sh_swiz} : {sh_one})") } else { sh_one.to_owned() };
+            *out += &format!("        uint cy = opt_lights[{idx}].col.y;\n");
+            *out += &format!("        vec3 pa = atten * {p_mul};\n");
+            *out += &format!("        diff_acc += {} * (max(dot_ln, 0.0) * pa);\n", unpack_rgb(&format!("opt_lights[{idx}].col.x")));
+            *out += &format!("        diff_acc += {} * pa;\n", unpack_rgb("cy"));
+            if spec_ch != 0 {
+                *out += &format!("        {sa_ty} sa = atten * {s_mul};\n");
+                if want_sp0 {
+                    *out += &format!("        spec_acc += {} * (lm8_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * sa);\n", unpack_spec(&format!("opt_lights[{idx}].col.z")));
+                }
+                if want_sp1 {
+                    *out += "        float s_nh = dot_nv + dot_ln;\n";
+                    *out += "        float rr_thr = float(light_opt_meta.y >> 16u) * (1.0 / 65535.0);\n";
+                    *out += "        if (s_nh > 0.0 || rr_thr == 0.0) {\n";
+                    *out += "            float h2 = max(2.0 + 2.0 * dot_vl, 1e-12);\n";
+                    *out += "            if (s_nh * s_nh >= h2 * rr_thr) {\n";
+                    *out += "                float nh = max(s_nh, 0.0) * inversesqrt(h2);\n";
+                    *out += &format!("                spec_acc += {} * (lm8_lut_u(nh, 6.5 / 30.0, REFLECT_RED) * sa);\n", unpack_spec(&format!("opt_lights[{idx}].col.w")));
+                    *out += "            }\n";
+                    *out += "        }\n";
+                }
             }
-            if want_sp1 {
-                out += "        float s_nh = dot_nv + dot_ln;
-";
-                out += "        float rr_thr = float(light_opt_meta.y >> 16u) * (1.0 / 65535.0);
-";
-                out += "        if (s_nh > 0.0 || rr_thr == 0.0) {
-";
-                out += "            float h2 = max(2.0 + 2.0 * dot_vl, 1e-12);
-";
-                out += "            if (s_nh * s_nh >= h2 * rr_thr) {
-";
-                out += "                float nh = max(s_nh, 0.0) * inversesqrt(h2);
-";
-                out += &format!("                spec_acc += {} * (lm8_lut_u(nh, 6.5 / 30.0, REFLECT_RED) * sa);
-", unpack_spec("opt_lights[k].col.w"));
-                out += "            }
-";
-                out += "        }
-";
+        } else {
+            *out += &format!("        diff_acc += {} * (max(dot_ln, 0.0) * atten);\n", unpack_rgb(&format!("opt_lights[{idx}].col.x")));
+            *out += &format!("        diff_acc += {} * atten;\n", unpack_rgb(&format!("opt_lights[{idx}].col.y")));
+            if spec_ch != 0 {
+                if want_sp0 {
+                    *out += &format!("        spec_acc += {} * (lm8_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * atten);\n", unpack_spec(&format!("opt_lights[{idx}].col.z")));
+                }
+                if want_sp1 {
+                    *out += "        float s_nh = dot_nv + dot_ln;\n";
+                    *out += "        float rr_thr = float(light_opt_meta.y >> 16u) * (1.0 / 65535.0);\n";
+                    *out += "        if (s_nh > 0.0 || rr_thr == 0.0) {\n";
+                    *out += "            float h2 = max(2.0 + 2.0 * dot_vl, 1e-12);\n";
+                    *out += "            if (s_nh * s_nh >= h2 * rr_thr) {\n";
+                    *out += "                float nh = max(s_nh, 0.0) * inversesqrt(h2);\n";
+                    *out += &format!("                spec_acc += {} * (lm8_lut_u(nh, 6.5 / 30.0, REFLECT_RED) * atten);\n", unpack_spec(&format!("opt_lights[{idx}].col.w")));
+                    *out += "            }\n";
+                    *out += "        }\n";
+                }
             }
+        }
+    };
+    if let [active, spots] = shape[29 + count * 2..] {
+        // Unroll with structured ifs (no synthetic do { ... } while (false) loops
+        // or breaks: Mesa Bifrost can leave a dangling JUMP past the shader end
+        // when pruning the empty block between consecutive single-trip loops).
+        for k in 0..active {
+            let idx = format!("{k}u");
+            let sn = (spots >> (k * 4)) & 15;
+            let has_spot = any_spot && sn < 8;
+            out += "    {\n";
+            if any_dir && any_point {
+                out += "        float atten = 1.0;\n";
+                out += "        float dot_ln = 0.0;\n";
+                if want_sp1 {
+                    out += "        float dot_vl = 0.0;\n";
+                }
+                out += "        bool lit = true;\n";
+                out += &format!("        if (((light_opt_meta.z >> {idx}) & 1u) != 0u) {{\n");
+                out += &format!("            vec3 lv = opt_lights[{idx}].pb.xyz;\n");
+                if has_spot {
+                    out += &format!("            vec4 sp = opt_lights[{idx}].sp;\n");
+                    out += "            float sd = dot(lv, sp.xyz);\n";
+                    out += &format!("            if (sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w)) {{ atten = 0.0; }} else {{ atten = lm8_lut_u(max(sd, 0.0), (float({sn}u) + 8.5) * (1.0 / 30.0), SPOTLIGHT); }}\n");
+                }
+                out += "            dot_ln = dot(lv, normal);\n";
+                if want_sp1 {
+                    out += "            dot_vl = dot(view, lv) * inv_v;\n";
+                }
+                if any_dist || any_spot {
+                    out += "            lit = atten != 0.0;\n";
+                }
+                out += "        } else {\n";
+                out += &format!("            vec3 lv = opt_lights[{idx}].pb.xyz + view;\n");
+                out += "            float d2 = dot(lv, lv);\n";
+                let mut closes = 0usize;
+                if any_dist {
+                    out += &format!("            if (d2 >= opt_lights[{idx}].ds.x) {{ lit = false; }} else {{\n");
+                    closes += 1;
+                }
+                if has_spot {
+                    out += &format!("            vec4 sp = opt_lights[{idx}].sp;\n");
+                    out += "            float sd_raw = dot(lv, sp.xyz);\n";
+                    out += "            if (sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w)) { lit = false; } else {\n";
+                    closes += 1;
+                    out += "            float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                    out += &format!("            atten = lm8_lut_u(max(sd_raw * inv_d, 0.0), (float({sn}u) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n");
+                    out += "            if (atten == 0.0) { lit = false; } else {\n";
+                    closes += 1;
+                } else {
+                    out += "            float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                }
+                out += "            dot_ln = dot(lv, normal) * inv_d;\n";
+                if want_sp1 {
+                    out += "            dot_vl = dot(view, lv) * (inv_d * inv_v);\n";
+                }
+                if any_dist {
+                    out += "            float dist = d2 * inv_d;\n";
+                    out += &format!("            vec2 dyz = opt_lights[{idx}].ds.yz;\n");
+                    out += "            if (dyz.y >= 0.0) {\n";
+                    out += &format!("                float place = clamp(dist * dyz.x + opt_lights[{idx}].pb.w, 0.0, 1.0);\n");
+                    out += "                atten *= lm8_lut_u(place, dyz.y, DISTANCE);\n";
+                    out += "            }\n";
+                }
+                if any_dist || any_spot {
+                    out += "            lit = atten != 0.0;\n";
+                }
+                for _ in 0..closes {
+                    out += "            }\n";
+                }
+                out += "        }\n";
+                out += "        if (lit) {\n";
+                emit_accum(&mut out, &idx);
+                out += "        }\n";
+            } else if any_dir {
+                out += &format!("        vec3 lv = opt_lights[{idx}].pb.xyz;\n");
+                out += "        float atten = 1.0;\n";
+                let mut closes = 0usize;
+                if has_spot {
+                    out += &format!("        vec4 sp = opt_lights[{idx}].sp;\n");
+                    out += "        float sd = dot(lv, sp.xyz);\n";
+                    out += "        if (!(sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w))) {\n";
+                    closes += 1;
+                    out += &format!("        atten = lm8_lut_u(max(sd, 0.0), (float({sn}u) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n");
+                    out += "        if (atten != 0.0) {\n";
+                    closes += 1;
+                }
+                out += "        float dot_ln = dot(lv, normal);\n";
+                if want_sp1 {
+                    out += "        float dot_vl = dot(view, lv) * inv_v;\n";
+                }
+                emit_accum(&mut out, &idx);
+                for _ in 0..closes {
+                    out += "        }\n";
+                }
+            } else {
+                out += &format!("        vec3 lv = opt_lights[{idx}].pb.xyz + view;\n");
+                out += "        float d2 = dot(lv, lv);\n";
+                let mut closes = 0usize;
+                if any_dist {
+                    out += &format!("        if (!(d2 >= opt_lights[{idx}].ds.x)) {{\n");
+                    closes += 1;
+                }
+                if has_spot {
+                    out += &format!("        vec4 sp = opt_lights[{idx}].sp;\n");
+                    out += "        float sd_raw = dot(lv, sp.xyz);\n";
+                    out += "        if (!(sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w))) {\n";
+                    closes += 1;
+                    out += "        float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                    out += &format!("        float atten = lm8_lut_u(max(sd_raw * inv_d, 0.0), (float({sn}u) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n");
+                    out += "        if (atten != 0.0) {\n";
+                    closes += 1;
+                } else {
+                    out += "        float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                    out += "        float atten = 1.0;\n";
+                }
+                out += "        float dot_ln = dot(lv, normal) * inv_d;\n";
+                if want_sp1 {
+                    out += "        float dot_vl = dot(view, lv) * (inv_d * inv_v);\n";
+                }
+                if all_dist {
+                    out += "        float dist = d2 * inv_d;\n";
+                    out += &format!("        vec2 dyz = opt_lights[{idx}].ds.yz;\n");
+                    out += &format!("        float place = clamp(dist * dyz.x + opt_lights[{idx}].pb.w, 0.0, 1.0);\n");
+                    out += "        atten *= lm8_lut_u(place, dyz.y, DISTANCE);\n";
+                    out += "        if (atten != 0.0) {\n";
+                    closes += 1;
+                } else if any_dist {
+                    out += "        float dist = d2 * inv_d;\n";
+                    out += &format!("        vec2 dyz = opt_lights[{idx}].ds.yz;\n");
+                    out += "        if (dyz.y >= 0.0) {\n";
+                    out += &format!("            float place = clamp(dist * dyz.x + opt_lights[{idx}].pb.w, 0.0, 1.0);\n");
+                    out += "            atten *= lm8_lut_u(place, dyz.y, DISTANCE);\n";
+                    out += "        }\n";
+                    out += "        if (atten != 0.0) {\n";
+                    closes += 1;
+                }
+                emit_accum(&mut out, &idx);
+                for _ in 0..closes {
+                    out += "        }\n";
+                }
+            }
+            out += "    }\n";
         }
     } else {
-        out += &format!("        diff_acc += {} * (max(dot_ln, 0.0) * atten);\n", unpack_rgb("opt_lights[k].col.x"));
-        out += &format!("        diff_acc += {} * atten;\n", unpack_rgb("opt_lights[k].col.y"));
-        if spec_ch != 0 {
-            if want_sp0 {
-                out += &format!("        spec_acc += {} * (lm8_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * atten);
-", unpack_spec("opt_lights[k].col.z"));
+        out += "    uint n = light_opt_meta.x;\n";
+        out += "    for (uint k = 0u; k < n; k++) {\n";
+        out += "        float atten = 1.0;\n";
+        out += "        float dot_ln;\n";
+        if want_sp1 {
+            out += "        float dot_vl;\n";
+        }
+        if any_dir && any_point {
+            out += "        if (((light_opt_meta.z >> k) & 1u) != 0u) {\n";
+            out += "            vec3 lv = opt_lights[k].pb.xyz;\n";
+            if any_spot {
+                out += "            uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;\n";
+                out += "            if (sn < 8u) {\n";
+                out += "                vec4 sp = opt_lights[k].sp;\n";
+                out += "                float sd = dot(lv, sp.xyz);\n";
+                out += "                if (sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w)) { atten = 0.0; } else { atten = lm8_lut_u(max(sd, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT); }\n";
+                out += "            }\n";
             }
+            out += "            dot_ln = dot(lv, normal);\n";
             if want_sp1 {
-                out += "        float s_nh = dot_nv + dot_ln;
-";
-                out += "        float rr_thr = float(light_opt_meta.y >> 16u) * (1.0 / 65535.0);
-";
-                out += "        if (s_nh > 0.0 || rr_thr == 0.0) {
-";
-                out += "            float h2 = max(2.0 + 2.0 * dot_vl, 1e-12);
-";
-                out += "            if (s_nh * s_nh >= h2 * rr_thr) {
-";
-                out += "                float nh = max(s_nh, 0.0) * inversesqrt(h2);
-";
-                out += &format!("                spec_acc += {} * (lm8_lut_u(nh, 6.5 / 30.0, REFLECT_RED) * atten);
-", unpack_spec("opt_lights[k].col.w"));
-                out += "            }
-";
-                out += "        }
-";
+                out += "            dot_vl = dot(view, lv) * inv_v;\n";
+            }
+            out += "        } else {\n";
+            out += "            vec3 lv = opt_lights[k].pb.xyz + view;\n";
+            out += "            float d2 = dot(lv, lv);\n";
+            if any_dist {
+                out += "            if (d2 >= opt_lights[k].ds.x) continue;\n";
+            }
+            if any_spot {
+                out += "            uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;\n";
+                out += "            float inv_d;\n";
+                out += "            if (sn < 8u) {\n";
+                out += "                vec4 sp = opt_lights[k].sp;\n";
+                out += "                float sd_raw = dot(lv, sp.xyz);\n";
+                out += "                if (sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w)) continue;\n";
+                out += "                inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                out += "                atten = lm8_lut_u(max(sd_raw * inv_d, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n";
+                out += "                if (atten == 0.0) continue;\n";
+                out += "            } else {\n";
+                out += "                inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                out += "            }\n";
+            } else {
+                out += "            float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+            }
+            out += "            dot_ln = dot(lv, normal) * inv_d;\n";
+            if want_sp1 {
+                out += "            dot_vl = dot(view, lv) * (inv_d * inv_v);\n";
+            }
+            if any_dist {
+                out += "            float dist = d2 * inv_d;\n";
+                out += "            vec2 dyz = opt_lights[k].ds.yz;\n";
+                out += "            if (dyz.y >= 0.0) {\n";
+                out += "                float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);\n";
+                out += "                atten *= lm8_lut_u(place, dyz.y, DISTANCE);\n";
+                out += "            }\n";
+            }
+            out += "        }\n";
+            if any_dist || any_spot {
+                out += "        if (atten == 0.0) continue;\n";
+            }
+        } else if any_dir {
+            out += "        vec3 lv = opt_lights[k].pb.xyz;\n";
+            if any_spot {
+                out += "        uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;\n";
+                out += "        if (sn < 8u) {\n";
+                out += "            vec4 sp = opt_lights[k].sp;\n";
+                out += "            float sd = dot(lv, sp.xyz);\n";
+                out += "            if (sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w)) continue;\n";
+                out += "            atten = lm8_lut_u(max(sd, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n";
+                out += "            if (atten == 0.0) continue;\n";
+                out += "        }\n";
+            }
+            out += "        dot_ln = dot(lv, normal);\n";
+            if want_sp1 {
+                out += "        dot_vl = dot(view, lv) * inv_v;\n";
+            }
+        } else {
+            out += "        vec3 lv = opt_lights[k].pb.xyz + view;\n";
+            out += "        float d2 = dot(lv, lv);\n";
+            if any_dist {
+                out += "        if (d2 >= opt_lights[k].ds.x) continue;\n";
+            }
+            if any_spot {
+                out += "        uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;\n";
+                out += "        float inv_d;\n";
+                out += "        if (sn < 8u) {\n";
+                out += "            vec4 sp = opt_lights[k].sp;\n";
+                out += "            float sd_raw = dot(lv, sp.xyz);\n";
+                out += "            if (sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w)) continue;\n";
+                out += "            inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                out += "            atten = lm8_lut_u(max(sd_raw * inv_d, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n";
+                out += "            if (atten == 0.0) continue;\n";
+                out += "        } else {\n";
+                out += "            inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                out += "        }\n";
+            } else {
+                out += "        float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+            }
+            out += "        dot_ln = dot(lv, normal) * inv_d;\n";
+            if want_sp1 {
+                out += "        dot_vl = dot(view, lv) * (inv_d * inv_v);\n";
+            }
+            if all_dist {
+                out += "        float dist = d2 * inv_d;\n";
+                out += "        vec2 dyz = opt_lights[k].ds.yz;\n";
+                out += "        float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);\n";
+                out += "        atten *= lm8_lut_u(place, dyz.y, DISTANCE);\n";
+                out += "        if (atten == 0.0) continue;\n";
+            } else if any_dist {
+                out += "        float dist = d2 * inv_d;\n";
+                out += "        vec2 dyz = opt_lights[k].ds.yz;\n";
+                out += "        if (dyz.y >= 0.0) {\n";
+                out += "            float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);\n";
+                out += "            atten *= lm8_lut_u(place, dyz.y, DISTANCE);\n";
+                out += "        }\n";
+                out += "        if (atten == 0.0) continue;\n";
             }
         }
+        emit_accum(&mut out, "k");
+        out += "    }\n";
     }
-    out += "    }
-";
     let shadow_alpha_unit = (has_shadow && (shadow & 0x800 != 0) && fresnel_primary && (shadow_pri || shadow_sec)).then_some((shadow >> 4) & 3);
     let (diff_a, late_shadow_a) = match shadow_alpha_unit {
         Some(u) if any_shadow_rgb => (format!("quantize(textures{u}.a)"), None),
