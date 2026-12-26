@@ -98,6 +98,19 @@ impl<T> Slab<T> {
     }
 }
 
+// Logical texture names can share a physical allocation until a writer
+// detaches. Only plain, private RGBA attachments can enter the reuse pool.
+struct Backing {
+    image: Image,
+    refs: u32,
+    shareable: bool,
+}
+
+struct TexSlot {
+    backing: NonZeroU32,
+    alpha_one: bool,
+}
+
 struct Target {
     color: Option<NonZeroU32>,
     depth: Option<NonZeroU32>,
@@ -197,7 +210,6 @@ impl Clock {
 struct PendingCopy {
     dst: NonZeroU32,
     src: NonZeroU32,
-    framebuffer: vk::Framebuffer,
     extent: (u32, u32),
     pass_dc: vk::RenderPass,
     pass_ld: vk::RenderPass,
@@ -448,93 +460,6 @@ impl Recorder {
         Ok(())
     }
 
-    fn flush_copies(&mut self, device: &Device) {
-        if self.pending_copies.is_empty() {
-            return;
-        }
-        if self.pass.is_some() {
-            self.end_3d_pass(device);
-        }
-        let Some(push) = device.push.as_ref() else {
-            self.pending_copies.clear();
-            return;
-        };
-        let raw = std::mem::take(&mut self.pending_copies);
-        let mut live = Vec::with_capacity(raw.len());
-        for i in 0..raw.len() {
-            if !rect_covered_by(raw[i].area, &raw[i + 1..]) {
-                live.push(&raw[i]);
-            }
-        }
-        if live.is_empty() {
-            return;
-        }
-        let first = live[0];
-        let (framebuffer, extent, pass_dc, pass_ld) = (first.framebuffer, first.extent, first.pass_dc, first.pass_ld);
-        let mut ux0 = i32::MAX;
-        let mut uy0 = i32::MAX;
-        let mut ux1 = i32::MIN;
-        let mut uy1 = i32::MIN;
-        for c in &live {
-            ux0 = ux0.min(c.area[0]);
-            uy0 = uy0.min(c.area[1]);
-            ux1 = ux1.max(c.area[0] + c.area[2]);
-            uy1 = uy1.max(c.area[1] + c.area[3]);
-        }
-        let uw = (ux1 - ux0).max(0);
-        let uh = (uy1 - uy0).max(0);
-        if uw == 0 || uh == 0 {
-            return;
-        }
-        let whole_tiles = ux0 == 0 && uy0 == 0 && uw as u32 == extent.0 && uh as u32 == extent.1;
-        let union_rect = [ux0, uy0, uw, uh];
-        let live_owned: Vec<PendingCopy> = live.iter().map(|c| PendingCopy {
-            dst: c.dst, src: c.src, framebuffer: c.framebuffer, extent: c.extent,
-            pass_dc: c.pass_dc, pass_ld: c.pass_ld, layout: c.layout, pipeline: c.pipeline,
-            nearest: c.nearest, src_sampled: c.src_sampled, src_stencil: c.src_stencil,
-            separate_stencil: c.separate_stencil, bytes: Vec::new(), area: c.area,
-        }).collect();
-        let fully_covered = rect_covered_by(union_rect, &live_owned);
-        let (pass, load_tag) = if whole_tiles && fully_covered { (pass_dc, "DC") } else { (pass_ld, "LD") };
-        if crate::prof::active() {
-            let serial = self.serial;
-            let dst = first.dst;
-            let draws = live.len();
-            let dropped = raw.len() - draws;
-            crate::prof::event(|s| {
-                use std::fmt::Write;
-                let _ = write!(s, "copies serial={serial} dst={dst} ext={}x{} area=({ux0},{uy0},{uw}x{uh}) load={load_tag} draws={draws} dropped={dropped}", extent.0, extent.1);
-            });
-        }
-        let render_area = vk::Rect2D { offset: vk::Offset2D { x: ux0, y: uy0 }, extent: vk::Extent2D { width: uw as u32, height: uh as u32 } };
-        let begin = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(render_area);
-        let command = self.command;
-        unsafe {
-            let d = &device.device;
-            d.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
-            d.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.0 as f32, height: extent.1 as f32, min_depth: 0.0, max_depth: 1.0 }]);
-            let mut bound_pipe = vk::Pipeline::null();
-            for c in &live {
-                if c.pipeline != bound_pipe {
-                    d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, c.pipeline);
-                    bound_pipe = c.pipeline;
-                }
-                let sc = vk::Rect2D { offset: vk::Offset2D { x: c.area[0], y: c.area[1] }, extent: vk::Extent2D { width: c.area[2] as u32, height: c.area[3] as u32 } };
-                d.cmd_set_scissor(command, 0, &[sc]);
-                let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
-                let infos = [info(c.src_sampled), info(c.src_stencil), [vk::DescriptorImageInfo::default().sampler(c.nearest)]];
-                let types = [vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER];
-                let used: &[usize] = if c.separate_stencil { &[0, 1, 2] } else { &[0, 2] };
-                let writes: Vec<_> = used.iter().map(|&n| vk::WriteDescriptorSet::default().dst_binding(n as u32 + 2).descriptor_type(types[n]).image_info(&infos[n])).collect();
-                push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, c.layout, 0, &writes);
-                d.cmd_push_constants(command, c.layout, vulkan::COPIES, 0, &c.bytes);
-                d.cmd_draw(command, 3, 1, 0, 0);
-            }
-            d.cmd_end_render_pass(command);
-        }
-        (self.pipeline, self.cache) = (vk::Pipeline::null(), Cache::default());
-    }
-
     fn end_3d_pass(&mut self, device: &Device) -> Option<(NonZeroU32, NonZeroU32)> {
         if self.pass.take().is_some() {
             if crate::prof::active() && !self.prof_pass_desc.is_empty() {
@@ -564,9 +489,8 @@ impl Recorder {
     }
 
     fn end_pass(&mut self, device: &Device) -> Option<(NonZeroU32, NonZeroU32)> {
-        let wasted = self.end_3d_pass(device);
-        self.flush_copies(device);
-        wasted
+        debug_assert!(self.pending_copies.is_empty(), "pending_copies must be flushed before Recorder::end_pass");
+        self.end_3d_pass(device)
     }
 
     fn submit(&mut self, device: &Device) -> Result<(), String> {
@@ -755,7 +679,12 @@ pub(super) struct VkExec {
     pub(super) device: std::sync::Arc<Device>,
     layout: Layout,
     recorder: Recorder,
-    images: Slab<Image>,
+    images: Slab<TexSlot>,
+    backings: Slab<Backing>,
+    // At most 16 spare images from replaced copy destinations. Ordinary
+    // texture deletion must not populate this queue during memory reclamation.
+    free_backings: VecDeque<NonZeroU32>,
+    target_fbs: HashMap<(Option<NonZeroU32>, Option<NonZeroU32>, vk::RenderPass), vk::Framebuffer>,
     targets: Slab<Target>,
     samplers: Slab<vk::Sampler>,
     programs: Slab<Program>,
@@ -805,9 +734,6 @@ pub(super) struct VkExec {
     current_at: [Option<(u64, usize)>; 16],
     nearest: vk::Sampler,
     linear_clamp: vk::Sampler,
-    depth_written_unread: rustc_hash::FxHashSet<NonZeroU32>,
-    depth_unread_streak: rustc_hash::FxHashMap<NonZeroU32, u8>,
-    depth_ever_read: rustc_hash::FxHashSet<NonZeroU32>,
     readback: Option<Buffer>,
     /// buffers of screens read back, for the next
     spare: Vec<Buffer>,
@@ -1541,6 +1467,9 @@ impl VkExec {
             layout,
             recorder,
             images: Slab::default(),
+            backings: Slab::default(),
+            free_backings: VecDeque::new(),
+            target_fbs: HashMap::new(),
             targets: Slab::default(),
             samplers: Slab::default(),
             programs: Slab::default(),
@@ -1578,9 +1507,6 @@ impl VkExec {
             current_at: [None; 16],
             nearest,
             linear_clamp,
-            depth_written_unread: Default::default(),
-            depth_unread_streak: Default::default(),
-            depth_ever_read: Default::default(),
             readback: None,
             spare: Vec::new(),
             staging,
@@ -1598,12 +1524,370 @@ impl VkExec {
         })
     }
 
-    fn mark_depth_read(&mut self, id: NonZeroU32) {
-        if self.images.get(id).is_some_and(|img| img.sampled != img.view) {
-            self.depth_written_unread.remove(&id);
-            self.depth_unread_streak.remove(&id);
-            self.depth_ever_read.insert(id);
+    #[inline]
+    fn img(&self, id: NonZeroU32) -> Option<&Image> {
+        let b = self.images.get(id)?.backing;
+        self.backings.get(b).map(|bk| &bk.image)
+    }
+
+    #[inline]
+    fn slot_alpha_one(&self, id: NonZeroU32) -> bool {
+        self.images.get(id).is_some_and(|s| s.alpha_one)
+    }
+
+    #[inline]
+    fn cow_eligible_backing(bk: &Backing) -> bool {
+        bk.shareable
+            && bk.image.format == vk::Format::R8G8B8A8_UNORM
+            && bk.image.levels == 1
+            && bk.image.layers == 1
+            && bk.image.sampled == bk.image.view
+            && bk.image.atomic == vk::ImageView::null()
+    }
+
+    #[inline]
+    fn cow_eligible(&self, id: NonZeroU32) -> bool {
+        self.images.get(id).and_then(|s| self.backings.get(s.backing)).is_some_and(Self::cow_eligible_backing)
+    }
+
+    fn destroy_backing(&mut self, b: NonZeroU32) {
+        let serial = self.recorder.serial;
+        let doomed_fbs: Vec<_> = self.target_fbs.keys().copied().filter(|&(cb, db, _)| cb == Some(b) || db == Some(b)).collect();
+        for key in doomed_fbs {
+            if let Some(fb) = self.target_fbs.remove(&key) {
+                self.recorder.doomed.push_back((serial, Doomed::Framebuffer(fb)));
+            }
         }
+        if let Some(bk) = self.backings.remove(b) {
+            self.recorder.doomed.push_back((serial, Doomed::Image(bk.image)));
+        }
+    }
+
+    fn release_backing(&mut self, b: NonZeroU32) {
+        self.drop_reference(b, false);
+    }
+
+    fn drop_reference(&mut self, b: NonZeroU32, recycle: bool) {
+        let Some(bk) = self.backings.get_mut(b) else { return };
+        debug_assert!(bk.refs > 0);
+        bk.refs -= 1;
+        if bk.refs > 0 {
+            return;
+        }
+        if recycle && self.free_backings.len() < 16 && Self::cow_eligible_backing(bk) {
+            self.free_backings.push_back(b);
+        } else {
+            self.destroy_backing(b);
+        }
+    }
+
+    fn drain_free_backings(&mut self) {
+        while let Some(b) = self.free_backings.pop_front() {
+            self.destroy_backing(b);
+        }
+    }
+
+    fn alloc_or_pop_backing(&mut self, extent: (u32, u32), has_storage: bool) -> Result<NonZeroU32, String> {
+        if let Some(i) = self.free_backings.iter().position(|&b| {
+            self.backings.get(b).is_some_and(|bk| bk.image.extent == extent && bk.image.has_storage == has_storage)
+        }) {
+            let b = self.free_backings.remove(i).expect("matched queue entry");
+            let bk = self.backings.get_mut(b).ok_or("missing recycled backing")?;
+            debug_assert_eq!(bk.refs, 0);
+            bk.refs = 1;
+            self.device.barrier(self.recorder.command);
+            return Ok(b);
+        }
+        let usage = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | if has_storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() };
+        let mut image = match self.device.image_with(vk::Format::R8G8B8A8_UNORM, extent, usage, 1, false, vk::ComponentMapping::default(), false) {
+            Err(_) if vulkan::SHORT.load(std::sync::atomic::Ordering::Relaxed) => {
+                self.drain_free_backings();
+                self.finish()?;
+                let img = self.device.image_with(vk::Format::R8G8B8A8_UNORM, extent, usage, 1, false, vk::ComponentMapping::default(), false)?;
+                vulkan::SHORT.store(false, std::sync::atomic::Ordering::Relaxed);
+                img
+            }
+            made => made?,
+        };
+        self.device.transition(self.recorder.command, &mut image, vk::ImageLayout::GENERAL);
+        Ok(self.backings.insert(Backing { image, refs: 1, shareable: true }))
+    }
+
+    fn plane_copy_opaque_program(&mut self) -> Result<glow::Program, String> {
+        const KEY: [i32; 5] = [0, 0, -6, 0, 0];
+        if let Some(&program) = self.transfers.get(&KEY) {
+            return Ok(program);
+        }
+        let fragment = String::from(r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(location = 0) out vec4 painted;
+layout(binding = 2) uniform highp texture2D source;
+layout(binding = 4) uniform sampler nearest;
+void main() {
+    painted = vec4(texelFetch(sampler2D(source, nearest), ivec2(gl_FragCoord.xy), 0).rgb, 1.0);
+}
+"#);
+        let program = self.compute_with_fragment(COPY_COMPUTE_SOURCE, Some(fragment))?;
+        self.transfers.insert(KEY, program);
+        Ok(program)
+    }
+
+    fn opaque_paint_available(&mut self) -> bool {
+        self.plane_copy_opaque_program().ok()
+            .and_then(|id| self.computes.get(id.0))
+            .is_some_and(|compute| compute.paint.is_some())
+    }
+
+    fn cow_detach_overwrite(&mut self, id: NonZeroU32) -> Result<(), String> {
+        if self.recorder.pending_copies.iter().any(|c| c.src == id) {
+            self.flush_copies();
+        }
+        let Some(slot) = self.images.get(id) else { return Ok(()) };
+        let old_b = slot.backing;
+        let Some(bk) = self.backings.get(old_b) else { return Ok(()) };
+        if bk.refs <= 1 {
+            if let Some(slot) = self.images.get_mut(id) {
+                slot.alpha_one = false;
+            }
+            return Ok(());
+        }
+        let (extent, has_storage) = (bk.image.extent, bk.image.has_storage);
+        let new_b = self.alloc_or_pop_backing(extent, has_storage)?;
+        if let Some(slot) = self.images.get_mut(id) {
+            slot.backing = new_b;
+            slot.alpha_one = false;
+        }
+        self.release_backing(old_b);
+        Ok(())
+    }
+
+    fn cow_detach_partial(&mut self, id: NonZeroU32) -> Result<(), String> {
+        let Some(slot) = self.images.get(id) else { return Ok(()) };
+        let (old_b, alpha_one) = (slot.backing, slot.alpha_one);
+        let Some(bk) = self.backings.get(old_b) else { return Ok(()) };
+        if bk.refs <= 1 && !alpha_one {
+            return Ok(());
+        }
+        if self.recorder.pending_copies.iter().any(|c| c.src == id || c.dst == id) {
+            self.flush_copies();
+        }
+        self.recorder.end_3d_pass(&self.device);
+        let Some(slot) = self.images.get(id) else { return Ok(()) };
+        let (old_b, alpha_one) = (slot.backing, slot.alpha_one);
+        let Some(bk) = self.backings.get(old_b) else { return Ok(()) };
+        if bk.refs <= 1 && !alpha_one {
+            return Ok(());
+        }
+        let (extent, has_storage, old_img) = (bk.image.extent, bk.image.has_storage, bk.image.image);
+        let new_b = self.alloc_or_pop_backing(extent, has_storage)?;
+        let command = self.recorder.command;
+        self.device.barrier(command);
+        if alpha_one {
+            // An RGBA bit copy would expose the original, non-opaque alpha.
+            let result = self.draw_opaque_copy(old_b, new_b, extent);
+            if let Err(error) = result {
+                self.release_backing(new_b);
+                return Err(error);
+            }
+            self.device.barrier(command);
+        } else {
+            let new_img = self.backings.get(new_b).ok_or("no new backing")?.image.image;
+            let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            let region = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(vk::Extent3D { width: extent.0, height: extent.1, depth: 1 });
+            // SAFETY: separate, same-sized RGBA8 images in GENERAL, outside a render pass.
+            unsafe { self.device.device.cmd_copy_image(command, old_img, vk::ImageLayout::GENERAL, new_img, vk::ImageLayout::GENERAL, &[region]) };
+            self.device.copied(command);
+        }
+        if let Some(slot) = self.images.get_mut(id) {
+            slot.backing = new_b;
+            slot.alpha_one = false;
+        }
+        self.release_backing(old_b);
+        Ok(())
+    }
+
+    fn draw_opaque_copy(&mut self, src: NonZeroU32, dst: NonZeroU32, extent: (u32, u32)) -> Result<(), String> {
+        let program = self.plane_copy_opaque_program()?;
+        let paint = self.computes.get(program.0).and_then(|c| c.paint.as_ref()).ok_or("no opaque copy pipeline")?;
+        let (_, pass, _) = self.painter.ok_or("no copy pass")?;
+        let layout = self.compute_layout.as_ref().ok_or("no copy layout")?;
+        Self::draw_copy(
+            &self.device, &mut self.recorder, &mut self.backings,
+            (paint, pass, layout.pipeline, self.nearest), [src, dst], &[],
+            [0, 0, extent.0 as i32, extent.1 as i32],
+        )
+    }
+
+    fn cow_materialize_alpha(&mut self, id: NonZeroU32) -> Result<(), String> {
+        if !self.slot_alpha_one(id) {
+            return Ok(());
+        }
+        self.cow_detach_partial(id)
+    }
+
+    fn resolve_target_fb(&mut self, target_id: NonZeroU32) -> Result<vk::Framebuffer, String> {
+        let target = self.targets.get(target_id).ok_or("no such framebuffer")?;
+        let (color, depth, pass, extent, bare_fb) = (target.color, target.depth, target.pass, target.extent, target.framebuffer);
+        if color.is_none() && depth.is_none() {
+            return Ok(bare_fb);
+        }
+        let backing = |id| self.images.get(id).map(|slot| slot.backing).ok_or("missing framebuffer attachment");
+        let cb = color.map(backing).transpose()?;
+        let db = depth.map(backing).transpose()?;
+        let key = (cb, db, pass);
+        if let Some(&fb) = self.target_fbs.get(&key) {
+            return Ok(fb);
+        }
+        let mut views = Vec::new();
+        if let Some(b) = cb {
+            views.push(self.backings.get(b).ok_or("no color backing")?.image.view);
+        }
+        if let Some(b) = db {
+            views.push(self.backings.get(b).ok_or("no depth backing")?.image.view);
+        }
+        let fb = self.device.framebuffer(pass, &views, extent)?;
+        self.target_fbs.insert(key, fb);
+        Ok(fb)
+    }
+
+    fn flush_copies(&mut self) {
+        if self.recorder.pending_copies.is_empty() {
+            return;
+        }
+        if self.recorder.pass.is_some() {
+            self.recorder.end_3d_pass(&self.device);
+        }
+        if self.device.push.is_none() {
+            self.recorder.pending_copies.clear();
+            return;
+        }
+        let raw = std::mem::take(&mut self.recorder.pending_copies);
+        let mut live = Vec::with_capacity(raw.len());
+        for i in 0..raw.len() {
+            if !rect_covered_by(raw[i].area, &raw[i + 1..]) {
+                live.push(&raw[i]);
+            }
+        }
+        if live.is_empty() {
+            return;
+        }
+        let first = live[0];
+        let (dst_id, extent, pass_dc, pass_ld) = (first.dst, first.extent, first.pass_dc, first.pass_ld);
+        let mut ux0 = i32::MAX;
+        let mut uy0 = i32::MAX;
+        let mut ux1 = i32::MIN;
+        let mut uy1 = i32::MIN;
+        for c in &live {
+            ux0 = ux0.min(c.area[0]);
+            uy0 = uy0.min(c.area[1]);
+            ux1 = ux1.max(c.area[0] + c.area[2]);
+            uy1 = uy1.max(c.area[1] + c.area[3]);
+        }
+        let uw = (ux1 - ux0).max(0);
+        let uh = (uy1 - uy0).max(0);
+        if uw == 0 || uh == 0 {
+            return;
+        }
+        let whole_image = ux0 == 0 && uy0 == 0 && uw as u32 == extent.0 && uh as u32 == extent.1;
+        // Discard the old contents only when the entire render area is
+        // covered and its edges fall on tiles or the image boundary.
+        let whole_tiles = (ux0 & 15) == 0 && (uy0 & 15) == 0
+            && ((uw & 15) == 0 || ux1 == extent.0 as i32)
+            && ((uh & 15) == 0 || uy1 == extent.1 as i32);
+        let union_rect = [ux0, uy0, uw, uh];
+        let live_owned: Vec<PendingCopy> = live.iter().map(|c| PendingCopy {
+            dst: c.dst, src: c.src, extent: c.extent,
+            pass_dc: c.pass_dc, pass_ld: c.pass_ld, layout: c.layout, pipeline: c.pipeline,
+            nearest: c.nearest, src_sampled: c.src_sampled, src_stencil: c.src_stencil,
+            separate_stencil: c.separate_stencil, bytes: Vec::new(), area: c.area,
+        }).collect();
+        let fully_covered = rect_covered_by(union_rect, &live_owned);
+        // A detach may change the framebuffer for this destination.
+        if whole_image && fully_covered {
+            if let Err(e) = self.cow_detach_overwrite(dst_id) {
+                log::error!("CoW overwrite detach failed in flush_copies: {e}");
+                return;
+            }
+        } else if let Err(e) = self.cow_detach_partial(dst_id) {
+            log::error!("CoW partial detach failed in flush_copies: {e}");
+            return;
+        }
+        let Some(dst_b) = self.images.get(dst_id).map(|s| s.backing) else { return };
+        let Some(dst_bk) = self.backings.get_mut(dst_b) else { return };
+        if dst_bk.image.framebuffer == vk::Framebuffer::null() {
+            match self.device.framebuffer(pass_dc, &[dst_bk.image.view], dst_bk.image.extent) {
+                Ok(fb) => dst_bk.image.framebuffer = fb,
+                Err(e) => {
+                    log::error!("copy framebuffer failed: {e}");
+                    return;
+                }
+            }
+        }
+        let framebuffer = dst_bk.image.framebuffer;
+        let Some(push) = self.device.push.as_ref() else { return };
+        let (pass, load_tag) = if whole_tiles && fully_covered { (pass_dc, "DC") } else { (pass_ld, "LD") };
+        if crate::prof::active() {
+            let serial = self.recorder.serial;
+            let dst = dst_id;
+            let draws = live.len();
+            let dropped = raw.len() - draws;
+            crate::prof::event(|s| {
+                use std::fmt::Write;
+                let _ = write!(s, "copies serial={serial} dst={dst} ext={}x{} area=({ux0},{uy0},{uw}x{uh}) load={load_tag} draws={draws} dropped={dropped}", extent.0, extent.1);
+            });
+        }
+        let render_area = vk::Rect2D { offset: vk::Offset2D { x: ux0, y: uy0 }, extent: vk::Extent2D { width: uw as u32, height: uh as u32 } };
+        let begin = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(render_area);
+        let command = self.recorder.command;
+        unsafe {
+            let d = &self.device.device;
+            self.device.barrier(command);
+            d.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
+            d.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.0 as f32, height: extent.1 as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            let mut bound_pipe = vk::Pipeline::null();
+            for c in &live {
+                if c.pipeline != bound_pipe {
+                    d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, c.pipeline);
+                    bound_pipe = c.pipeline;
+                }
+                let sc = vk::Rect2D { offset: vk::Offset2D { x: c.area[0], y: c.area[1] }, extent: vk::Extent2D { width: c.area[2] as u32, height: c.area[3] as u32 } };
+                d.cmd_set_scissor(command, 0, &[sc]);
+                let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+                let infos = [info(c.src_sampled), info(c.src_stencil), [vk::DescriptorImageInfo::default().sampler(c.nearest)]];
+                let types = [vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER];
+                let used: &[usize] = if c.separate_stencil { &[0, 1, 2] } else { &[0, 2] };
+                let writes: Vec<_> = used.iter().map(|&n| vk::WriteDescriptorSet::default().dst_binding(n as u32 + 2).descriptor_type(types[n]).image_info(&infos[n])).collect();
+                push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, c.layout, 0, &writes);
+                if !c.bytes.is_empty() {
+                    d.cmd_push_constants(command, c.layout, vulkan::COPIES, 0, &c.bytes);
+                }
+                d.cmd_draw(command, 3, 1, 0, 0);
+            }
+            d.cmd_end_render_pass(command);
+            self.device.barrier(command);
+        }
+        (self.recorder.pipeline, self.recorder.cache) = (vk::Pipeline::null(), Cache::default());
+    }
+
+    fn end_pass(&mut self) -> Option<(NonZeroU32, NonZeroU32)> {
+        let wasted = self.recorder.end_3d_pass(&self.device);
+        self.flush_copies();
+        wasted
+    }
+
+    fn submit_rec(&mut self) -> Result<(), String> {
+        self.flush_copies();
+        self.recorder.submit(&self.device)
+    }
+
+    fn submit_rec_with(&mut self, wait: Option<vk::Semaphore>, signal: Option<vk::Semaphore>) -> Result<(), String> {
+        self.flush_copies();
+        self.recorder.submit_with(&self.device, wait, signal)
     }
 
     /// the longest side the device takes for an image, a framebuffer and
@@ -1656,6 +1940,7 @@ impl VkExec {
         let mut image = match self.device.image_with(format, extent, usage, levels, cube, components, false) {
             // short of memory: again once the GPU let go of what it finished with
             Err(_) if vulkan::SHORT.load(std::sync::atomic::Ordering::Relaxed) => {
+                self.drain_free_backings();
                 self.finish()?;
                 let image = self.device.image_with(format, extent, usage, levels, cube, components, false)?;
                 vulkan::SHORT.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1663,10 +1948,13 @@ impl VkExec {
             }
             made => made?,
         };
-        self.recorder.end_pass(&self.device);
+        self.end_pass();
         self.device.transition(self.recorder.command, &mut image, vk::ImageLayout::GENERAL);
-        if let Some(old) = self.images.fill(id.0, image) {
-            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(old)));
+        let shareable = attachment && self.device.paints
+            && [components.r, components.g, components.b, components.a].iter().all(|&c| c == vk::ComponentSwizzle::IDENTITY);
+        let b = self.backings.insert(Backing { image, refs: 1, shareable });
+        if let Some(old) = self.images.fill(id.0, TexSlot { backing: b, alpha_one: false }) {
+            self.release_backing(old.backing);
         }
         Ok(())
     }
@@ -1675,51 +1963,34 @@ impl VkExec {
     /// needs it.
     fn ensure_storage(&mut self, texture: NonZeroU32) -> Result<(), String> {
         self.flush_clears(|pending| pending == texture);
-        let old = self.images.get(texture).ok_or("no such image for storage")?;
+        self.cow_detach_partial(texture)?;
+        let old = self.img(texture).ok_or("no such image for storage")?;
         if old.has_storage {
             return Ok(());
         }
+        let (fmt, ext, levels, layers_n, has_atomic, old_img) = (old.format, old.extent, old.levels, old.layers, old.atomic != vk::ImageView::null(), old.image);
         let usage = vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::STORAGE;
-        let mut image = self.device.image_with(old.format, old.extent, usage, old.levels, old.layers == 6, vk::ComponentMapping::default(), old.atomic != vk::ImageView::null())?;
-        self.recorder.end_pass(&self.device);
+        let mut image = self.device.image_with(fmt, ext, usage, levels, layers_n == 6, vk::ComponentMapping::default(), has_atomic)?;
+        self.end_pass();
         let command = self.recorder.command;
         self.device.transition(command, &mut image, vk::ImageLayout::GENERAL);
-        let regions: Vec<_> = (0..old.levels)
+        let regions: Vec<_> = (0..levels)
             .map(|level| {
-                let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).layer_count(old.layers);
-                let extent = vk::Extent3D { width: (old.extent.0 >> level).max(1), height: (old.extent.1 >> level).max(1), depth: 1 };
+                let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).layer_count(layers_n);
+                let extent = vk::Extent3D { width: (ext.0 >> level).max(1), height: (ext.1 >> level).max(1), depth: 1 };
                 vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(extent)
             })
             .collect();
         self.device.barrier(command);
-        unsafe { self.device.device.cmd_copy_image(command, old.image, vk::ImageLayout::GENERAL, image.image, vk::ImageLayout::GENERAL, &regions) };
+        unsafe { self.device.device.cmd_copy_image(command, old_img, vk::ImageLayout::GENERAL, image.image, vk::ImageLayout::GENERAL, &regions) };
         self.device.copied(command);
-        let mut framebuffers = Vec::new();
-        for (at, target) in self.targets.items.iter().enumerate().filter_map(|(at, target)| Some((at, target.as_ref()?))).filter(|(_, target)| target.color == Some(texture)) {
-            let mut views = vec![image.view];
-            views.extend(target.depth.and_then(|depth| self.images.get(depth)).map(|depth| depth.view));
-            match self.device.framebuffer(target.pass, &views, target.extent) {
-                Ok(framebuffer) => framebuffers.push((at, framebuffer)),
-                Err(error) => {
-                    let serial = self.recorder.serial;
-                    self.recorder.doomed.extend(framebuffers.into_iter().map(|(_, framebuffer)| (serial, Doomed::Framebuffer(framebuffer))));
-                    self.recorder.doomed.push_back((serial, Doomed::Image(image)));
-                    return Err(error);
-                }
-            }
-        }
-        for (at, framebuffer) in framebuffers {
-            if let Some(target) = self.targets.items[at].as_mut() {
-                let old = std::mem::replace(&mut target.framebuffer, framebuffer);
-                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(old)));
-            }
-        }
-        if let Some(old) = self.images.fill(texture, image) {
-            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(old)));
+        let new_b = self.backings.insert(Backing { image, refs: 1, shareable: self.device.paints });
+        if let Some(old_slot) = self.images.fill(texture, TexSlot { backing: new_b, alpha_one: false }) {
+            self.release_backing(old_slot.backing);
         }
         Ok(())
     }
@@ -1728,48 +1999,30 @@ impl VkExec {
     /// time, for its r32ui view, and its framebuffers with it
     fn atomic(&mut self, texture: NonZeroU32) -> Result<(), String> {
         self.flush_clears(|pending| pending == texture);
-        let old = self.images.get(texture).ok_or("no such shadow texture")?;
+        self.cow_detach_partial(texture)?;
+        let old = self.img(texture).ok_or("no such shadow texture")?;
         if old.atomic != vk::ImageView::null() {
             return Ok(());
         }
+        let (fmt, ext, levels, old_img) = (old.format, old.extent, old.levels, old.image);
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE;
-        let mut image = self.device.image_with(old.format, old.extent, usage, old.levels, false, vk::ComponentMapping::default(), true)?;
-        self.recorder.end_pass(&self.device);
+        let mut image = self.device.image_with(fmt, ext, usage, levels, false, vk::ComponentMapping::default(), true)?;
+        self.end_pass();
         let command = self.recorder.command;
         self.device.transition(command, &mut image, vk::ImageLayout::GENERAL);
-        let regions: Vec<_> = (0..old.levels)
+        let regions: Vec<_> = (0..levels)
             .map(|level| {
                 let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).layer_count(1);
-                let extent = vk::Extent3D { width: (old.extent.0 >> level).max(1), height: (old.extent.1 >> level).max(1), depth: 1 };
+                let extent = vk::Extent3D { width: (ext.0 >> level).max(1), height: (ext.1 >> level).max(1), depth: 1 };
                 vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(extent)
             })
             .collect();
         self.device.barrier(command);
-        unsafe { self.device.device.cmd_copy_image(command, old.image, vk::ImageLayout::GENERAL, image.image, vk::ImageLayout::GENERAL, &regions) };
+        unsafe { self.device.device.cmd_copy_image(command, old_img, vk::ImageLayout::GENERAL, image.image, vk::ImageLayout::GENERAL, &regions) };
         self.device.copied(command);
-        // its framebuffers made before the swap, so a failure leaves none on the old image
-        let mut framebuffers = Vec::new();
-        for (at, target) in self.targets.items.iter().enumerate().filter_map(|(at, target)| Some((at, target.as_ref()?))).filter(|(_, target)| target.color == Some(texture)) {
-            let mut views = vec![image.view];
-            views.extend(target.depth.and_then(|depth| self.images.get(depth)).map(|depth| depth.view));
-            match self.device.framebuffer(target.pass, &views, target.extent) {
-                Ok(framebuffer) => framebuffers.push((at, framebuffer)),
-                Err(error) => {
-                    let serial = self.recorder.serial;
-                    self.recorder.doomed.extend(framebuffers.into_iter().map(|(_, framebuffer)| (serial, Doomed::Framebuffer(framebuffer))));
-                    self.recorder.doomed.push_back((serial, Doomed::Image(image)));
-                    return Err(error);
-                }
-            }
-        }
-        for (at, framebuffer) in framebuffers {
-            if let Some(target) = self.targets.items[at].as_mut() {
-                let old = std::mem::replace(&mut target.framebuffer, framebuffer);
-                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(old)));
-            }
-        }
-        if let Some(old) = self.images.fill(texture, image) {
-            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(old)));
+        let new_b = self.backings.insert(Backing { image, refs: 1, shareable: self.device.paints });
+        if let Some(old_slot) = self.images.fill(texture, TexSlot { backing: new_b, alpha_one: false }) {
+            self.release_backing(old_slot.backing);
         }
         Ok(())
     }
@@ -1791,9 +2044,21 @@ impl VkExec {
     }
 
     fn copy_in(&mut self, texture: glow::Texture, bytes: &[u8], regions: &mut [vk::BufferImageCopy]) -> Result<(), String> {
-        let image = self.images.get(texture.0).ok_or("no such texture")?.image;
         self.flush_clears(|pending| pending == texture.0);
-        self.recorder.end_pass(&self.device);
+        self.end_pass();
+        let full_ow = regions.len() == 1
+            && self.img(texture.0).is_some_and(|img| {
+                let r = &regions[0];
+                img.levels == 1 && img.layers == 1
+                    && r.image_offset.x == 0 && r.image_offset.y == 0
+                    && r.image_extent.width == img.extent.0 && r.image_extent.height == img.extent.1
+            });
+        if full_ow {
+            self.cow_detach_overwrite(texture.0)?;
+        } else {
+            self.cow_detach_partial(texture.0)?;
+        }
+        let image = self.img(texture.0).ok_or("no such texture")?.image;
         // to 8, a compressed block's size
         let (buffer, at) = match self.staging.push(&self.device, &mut self.recorder, bytes, 8) {
             Ok(at) => (self.staging.buffer.buffer, at as u64),
@@ -1835,14 +2100,14 @@ impl VkExec {
     }
 
     pub(super) fn upload(&mut self, texture: glow::Texture, rows: &[u8]) -> Result<(), String> {
-        let (width, height) = self.images.get(texture.0).ok_or("no such texture")?.extent;
+        let (width, height) = self.img(texture.0).ok_or("no such texture")?.extent;
         self.upload_to(texture, 0, 0, (0, 0, width, height), rows)
     }
 
     /// rows of a depth texture, as GL's DEPTH_STENCIL / UNSIGNED_INT_24_8
     /// words, depth << 8 | stencil.
     pub(super) fn upload_depth(&mut self, texture: glow::Texture, top: u32, (width, count): (u32, u32), words: &[u8]) -> Result<(), String> {
-        let float = self.images.get(texture.0).ok_or("no such texture")?.format == vk::Format::D32_SFLOAT_S8_UINT;
+        let float = self.img(texture.0).ok_or("no such texture")?.format == vk::Format::D32_SFLOAT_S8_UINT;
         let texels = (width * count) as usize;
         let mut bytes = vec![0u8; texels * 4 + texels.next_multiple_of(4)];
         for (p, word) in words.chunks_exact(4).take(texels).enumerate() {
@@ -1876,22 +2141,29 @@ impl VkExec {
     /// a target with nothing attached takes its size from `bare`, for a
     /// shadow map drawn as an image
     pub(super) fn make_target(&mut self, id: glow::Framebuffer, color: Option<glow::Texture>, depth: Option<glow::Texture>, bare: Option<(u32, u32)>) -> Result<(), String> {
-        let mut views = Vec::new();
         let mut formats = [None, None];
         let mut extent = None;
         for (n, texture) in [color, depth].into_iter().enumerate() {
             if let Some(texture) = texture {
-                let image = self.images.get(texture.0).ok_or("no such texture to draw to")?;
-                views.push(image.view);
+                let image = self.img(texture.0).ok_or("no such texture to draw to")?;
                 formats[n] = Some(image.format);
                 extent = Some(extent.unwrap_or(image.extent));
             }
         }
         let extent = extent.or(bare).ok_or("a framebuffer with nothing to draw to")?;
         let pass = self.pass(formats[0], formats[1])?;
-        let framebuffer = self.device.framebuffer(pass, &views, extent)?;
-        if let Some(old) = self.targets.fill(id.0, Target { color: color.map(|color| color.0), depth: depth.map(|depth| depth.0), pass, framebuffer, extent }) {
-            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(old.framebuffer)));
+        let bare_fb = if color.is_none() && depth.is_none() {
+            self.device.framebuffer(pass, &[], extent)?
+        } else {
+            vk::Framebuffer::null()
+        };
+        if let Some(old) = self.targets.fill(id.0, Target { color: color.map(|color| color.0), depth: depth.map(|depth| depth.0), pass, framebuffer: bare_fb, extent }) {
+            if old.framebuffer != vk::Framebuffer::null() {
+                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(old.framebuffer)));
+            }
+        }
+        if color.is_some() || depth.is_some() {
+            self.resolve_target_fb(id.0)?;
         }
         Ok(())
     }
@@ -1943,17 +2215,24 @@ impl VkExec {
         if !self.clears.iter().any(|(texture, ..)| only(*texture)) {
             return;
         }
-        self.recorder.end_pass(&self.device);
-        let command = self.recorder.command;
-        self.device.barrier(command);
+        self.end_pass();
         let mut i = 0;
         while i < self.clears.len() {
             if !only(self.clears[i].0) {
                 i += 1;
                 continue;
             }
-            let (texture, kind, pixel) = self.clears.swap_remove(i);
-            let Some(image) = self.images.get(texture) else { continue };
+            // A failed allocation must never clear the other alias.
+            let texture = self.clears[i].0;
+            if let Err(error) = self.cow_detach_overwrite(texture) {
+                log::error!("Vulkan could not separate a pending clear, {error}");
+                i += 1;
+                continue;
+            }
+            let (_, kind, pixel) = self.clears.swap_remove(i);
+            let command = self.recorder.command;
+            self.device.barrier(command);
+            let Some(image) = self.img(texture) else { continue };
             let (aspect, value) = clear_value(kind, &pixel);
             let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
             unsafe {
@@ -1963,7 +2242,7 @@ impl VkExec {
                 }
             }
         }
-        self.device.copied(command);
+        self.device.copied(self.recorder.command);
     }
 
     /// GL's flush_clears: all pending, or those of one texture.
@@ -2178,7 +2457,7 @@ void main() {
     /// Queue a normal copy so later writes can cover it in whole or in part.
     pub(super) fn scaled_alias(&mut self, source: glow::Texture, target: glow::Texture) -> Result<bool, String> {
         if !self.device.paints || source == target || ![source, target].iter().all(|t|
-            self.images.get(t.0).is_some_and(|i| i.extent == (256, 832) && i.format == vk::Format::R8G8B8A8_UNORM)
+            self.img(t.0).is_some_and(|i| i.extent == (256, 832) && i.format == vk::Format::R8G8B8A8_UNORM)
         ) {
             return Ok(false);
         }
@@ -2217,28 +2496,114 @@ void main() {
     /// x, y, width and height, of images[1].
     pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32), area: [i32; 4]) -> Result<(), String> {
         if crate::prof::split() && self.recorder.pass.is_some() {
-            self.recorder.submit(&self.device)?;
+            self.submit_rec()?;
         }
         self.recorder.recorded += 1;
-        self.mark_depth_read(images[0].0);
+        // CoW 1:1 full-image identity copy fast path (fmt 0->0 / 0->1 / 1->0 / 1->1, scale 1x1, flip=0).
+        if images[0] != images[1] && self.cow_eligible(images[0].0) && self.cow_eligible(images[1].0) {
+            let val = |name: &str| values.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+            if let Some(in_f_s) = val("input_format") {
+                let in_f = in_f_s[0];
+                let out_f = val("output_format").map_or(-1, |v| v[0]);
+                let scale = val("scale").unwrap_or(&[0, 0]);
+                let flip = val("flip").map_or(-1, |v| v[0]);
+                let src_row = val("source_row").map_or(-1, |v| v[0]);
+                let src_col = val("source_column").map_or(-1, |v| v[0]);
+                let tgt_row = val("target_row").map_or(-1, |v| v[0]);
+                let in_h = val("input_height").map_or(-1, |v| v[0]);
+                let out_h = val("output_height").map_or(-1, |v| v[0]);
+                let src_h = val("source_height").map_or(-1, |v| v[0]);
+                let sz = val("size").unwrap_or(&[0, 0]);
+                let sw = self.img(images[0].0).map(|i| i.extent).unwrap_or((0, 0));
+                let dw = self.img(images[1].0).map(|i| i.extent).unwrap_or((0, 0));
+                if sw == dw
+                    && area == [0, 0, dw.0 as i32, dw.1 as i32]
+                    && sz == [dw.0 as i32, dw.1 as i32]
+                    && scale == [1, 1] && flip == 0
+                    && matches!(in_f, 0 | 1) && matches!(out_f, 0 | 1)
+                    && src_row == 0 && src_col == 0 && tgt_row == 0 && val("target_column") == Some(&[0])
+                    && in_h == dw.1 as i32 && out_h == dw.1 as i32 && src_h == dw.1 as i32
+                    // A deferred RGB8 conversion must be realizable even if
+                    // its next use is a partial write or a CPU readback.
+                    && ((in_f == 0 && out_f == 0) || self.opaque_paint_available())
+                {
+                    if !self.held.is_empty() {
+                        self.release()?;
+                    }
+                    self.flush_clears(|pending| pending == images[0].0);
+                    self.clears.retain(|(pending, ..)| *pending != images[1].0);
+                    self.recorder.end_3d_pass(&self.device);
+                    if !self.recorder.pending_copies.is_empty() {
+                        if self.recorder.pending_copies[0].dst == images[0].0
+                            || self.recorder.pending_copies.iter().any(|c| c.src == images[1].0)
+                        {
+                            self.flush_copies();
+                        } else if self.recorder.pending_copies[0].dst == images[1].0 {
+                            self.recorder.pending_copies.clear();
+                        }
+                    }
+                    let (src_b, src_a1) = {
+                        let s = self.images.get(images[0].0).ok_or("no such src")?;
+                        (s.backing, s.alpha_one)
+                    };
+                    let old_dst_b = self.images.get(images[1].0).ok_or("no such dst")?.backing;
+                    let new_a1 = src_a1 || in_f == 1 || out_f == 1;
+                    if old_dst_b != src_b {
+                        if let Some(bk) = self.backings.get_mut(src_b) {
+                            bk.refs += 1;
+                        }
+                        if let Some(dst_slot) = self.images.get_mut(images[1].0) {
+                            dst_slot.backing = src_b;
+                            dst_slot.alpha_one = new_a1;
+                        }
+                        self.drop_reference(old_dst_b, true);
+                    } else if let Some(dst_slot) = self.images.get_mut(images[1].0) {
+                        dst_slot.alpha_one = new_a1;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         for texture in images {
             self.flush_clears(|pending| pending == texture.0);
         }
         self.recorder.end_3d_pass(&self.device);
-        let program = self.made_for(area, program, values)?;
+        // If src has deferred alpha_one=true, either forward it into a direct transfer (input_format=1)
+        // or materialize alpha before sampling.
+        let src_a1 = self.slot_alpha_one(images[0].0);
+        let is_transfer = values.iter().any(|(k, _)| *k == "input_format");
+        let one_arr = [1i32];
+        let mut eff_values_buf: Vec<(&str, &[i32])>;
+        let eff_values: &[(&str, &[i32])] = if src_a1 && is_transfer
+            && values.iter().find(|(k, _)| *k == "input_format").is_some_and(|(_, v)| v.first() == Some(&0))
+        {
+            eff_values_buf = values.to_vec();
+            for (k, v) in &mut eff_values_buf {
+                if *k == "input_format" {
+                    *v = &one_arr;
+                }
+            }
+            &eff_values_buf
+        } else {
+            if src_a1 && !is_transfer {
+                self.cow_materialize_alpha(images[0].0)?;
+            }
+            values
+        };
+        let program = self.made_for(area, program, eff_values)?;
         let is_paint = self.computes.get(program.0).ok_or("no such compute shader")?.paint.is_some();
         if crate::prof::active() {
             let serial = self.recorder.serial;
-            let val = |name: &str| values.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+            let val = |name: &str| eff_values.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
             let scale = val("scale").unwrap_or(&[0, 0]);
             let in_f = val("input_format").and_then(|v| v.first().copied()).unwrap_or(-1);
             let out_f = val("output_format").and_then(|v| v.first().copied()).unwrap_or(-1);
             let flip = val("flip").and_then(|v| v.first().copied()).unwrap_or(-1);
             let lrg = val("levels_rg").unwrap_or(&[-1, -1]);
             let opq = val("opaque").and_then(|v| v.first().copied()).unwrap_or(-1);
-            let sw = self.images.get(images[0].0).map(|i| i.extent).unwrap_or((0, 0));
-            let dw = self.images.get(images[1].0).map(|i| i.extent).unwrap_or((0, 0));
-            let sep = self.images.get(images[0].0).is_some_and(|i| i.sampled != i.view);
+            let sw = self.img(images[0].0).map(|i| i.extent).unwrap_or((0, 0));
+            let dw = self.img(images[1].0).map(|i| i.extent).unwrap_or((0, 0));
+            let sep = self.img(images[0].0).is_some_and(|i| i.sampled != i.view);
             crate::prof::event(|s| {
                 use std::fmt::Write;
                 let _ = write!(
@@ -2253,28 +2618,23 @@ void main() {
             });
         }
         if is_paint {
+            if let Some(first) = self.recorder.pending_copies.first() {
+                if first.dst != images[1].0 || first.dst == images[0].0 || images[0].0 == images[1].0 {
+                    self.flush_copies();
+                }
+            }
             let compute = self.computes.get(program.0).unwrap();
             let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
             if let (Some(paint), Some((_, pass_dc, pass_ld))) = (&compute.paint, self.painter) {
-                if let Some(first) = self.recorder.pending_copies.first() {
-                    if first.dst != images[1].0 || first.dst == images[0].0 || images[0].0 == images[1].0 {
-                        self.recorder.flush_copies(&self.device);
-                    }
-                }
-                let mut bytes = push_constants(&paint.constants, values)?;
+                let mut bytes = push_constants(&paint.constants, eff_values)?;
                 if let Some((_, offset, _)) = paint.constants.iter().find(|(name, ..)| name == "paint_first") {
                     bytes[*offset..offset + 4].copy_from_slice(&(area[1] + area[3] - 1).to_le_bytes());
                 }
-                let target = self.images.get_mut(images[1].0).ok_or("no such image")?;
-                if target.framebuffer == vk::Framebuffer::null() {
-                    target.framebuffer = self.device.framebuffer(pass_dc, &[target.view], target.extent)?;
-                }
-                let (framebuffer, extent) = (target.framebuffer, target.extent);
-                let source = self.images.get(images[0].0).ok_or("no such image")?;
+                let extent = self.img(images[1].0).ok_or("no such image")?.extent;
+                let source = self.img(images[0].0).ok_or("no such image")?;
                 let pending = PendingCopy {
                     dst: images[1].0,
                     src: images[0].0,
-                    framebuffer,
                     extent,
                     pass_dc,
                     pass_ld,
@@ -2289,25 +2649,26 @@ void main() {
                 };
                 if images[0].0 == images[1].0 {
                     self.recorder.pending_copies.push(pending);
-                    self.recorder.flush_copies(&self.device);
+                    self.flush_copies();
                 } else {
                     self.recorder.pending_copies.push(pending);
                 }
                 return Ok(());
             }
         }
-        self.recorder.flush_copies(&self.device);
-        if self.images.get(images[0].0).is_some_and(|img| img.sampled == img.view && !img.has_storage) {
+        self.flush_copies();
+        self.cow_detach_partial(images[1].0)?;
+        if self.img(images[0].0).is_some_and(|img| img.sampled == img.view && !img.has_storage) {
             self.ensure_storage(images[0].0)?;
         }
-        if self.images.get(images[1].0).is_some_and(|img| !img.has_storage) {
+        if self.img(images[1].0).is_some_and(|img| !img.has_storage) {
             self.ensure_storage(images[1].0)?;
         }
         let compute = self.computes.get(program.0).ok_or("no such compute shader")?;
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
         let push = self.device.push.as_ref().ok_or("no push descriptors")?;
-        let bytes = push_constants(&compute.constants, values)?;
-        let [Some(source), Some(target)] = images.map(|texture| self.images.get(texture.0)) else { return Err("no such image".to_owned()) };
+        let bytes = push_constants(&compute.constants, eff_values)?;
+        let [Some(source), Some(target)] = images.map(|texture| self.img(texture.0)) else { return Err("no such image".to_owned()) };
         let command = self.recorder.command;
         let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
         let infos = [info(source.view), info(target.view), info(source.sampled), info(source.stencil), [vk::DescriptorImageInfo::default().sampler(self.nearest)]];
@@ -2328,18 +2689,18 @@ void main() {
     }
 
     /// dispatch's copy drawn.
-    fn draw_copy(device: &Device, recorder: &mut Recorder, all: &mut Slab<Image>, (paint, pass, layout, nearest): (&Paint, vk::RenderPass, vk::PipelineLayout, vk::Sampler), images: [glow::Texture; 2], values: &[(&str, &[i32])], [x, y, width, height]: [i32; 4]) -> Result<(), String> {
+    fn draw_copy(device: &Device, recorder: &mut Recorder, backings: &mut Slab<Backing>, (paint, pass, layout, nearest): (&Paint, vk::RenderPass, vk::PipelineLayout, vk::Sampler), [src_b, tgt_b]: [NonZeroU32; 2], values: &[(&str, &[i32])], [x, y, width, height]: [i32; 4]) -> Result<(), String> {
         let push = device.push.as_ref().ok_or("no push descriptors")?;
         let mut bytes = push_constants(&paint.constants, values)?;
         if let Some((_, offset, _)) = paint.constants.iter().find(|(name, ..)| name == "paint_first") {
             bytes[*offset..offset + 4].copy_from_slice(&(y + height - 1).to_le_bytes());
         }
-        let target = all.get_mut(images[1].0).ok_or("no such image")?;
+        let target = &mut backings.get_mut(tgt_b).ok_or("no such backing")?.image;
         if target.framebuffer == vk::Framebuffer::null() {
             target.framebuffer = device.framebuffer(pass, &[target.view], target.extent)?;
         }
         let (framebuffer, extent) = (target.framebuffer, target.extent);
-        let source = all.get(images[0].0).ok_or("no such image")?;
+        let source = &backings.get(src_b).ok_or("no such backing")?.image;
         let area = vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width: width as u32, height: height as u32 } };
         let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
         let infos = [info(source.sampled), info(source.stencil), [vk::DescriptorImageInfo::default().sampler(nearest)]];
@@ -2370,13 +2731,14 @@ void main() {
     /// blitted when scaled up a whole number of times, else through a compute
     /// shader, as drivers round differently.
     pub(super) fn blit(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 8]]) -> Result<(), String> {
-        self.mark_depth_read(source.0);
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
-        self.recorder.end_pass(&self.device);
+        self.end_pass();
+        self.cow_materialize_alpha(source.0)?;
+        self.cow_detach_partial(target.0)?;
         if crate::prof::split() {
             crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "blit serial={} rects={rects:?}", self.recorder.serial); });
         }
-        let format = self.images.get(source.0).ok_or("no such texture")?.format;
+        let format = self.img(source.0).ok_or("no such texture")?.format;
         let blits = match self.blits.iter().find(|(known, _)| *known == format) {
             Some(&(_, blits)) => blits,
             None => {
@@ -2394,7 +2756,7 @@ void main() {
         if rects.is_empty() {
             return Ok(());
         }
-        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0).and_then(|s| self.backings.get(s.backing)).map(|bk| &bk.image)) else { return Err("no such texture".to_owned()) };
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vulkan::aspect(format)).layer_count(1);
         let regions: Vec<_> = rects
             .iter()
@@ -2415,7 +2777,7 @@ void main() {
     /// a rectangle the right way round scaled into the scratch buffer as
     /// the target's copy takes it, and copied in.
     fn scale_through_buffer(&mut self, source: glow::Texture, target: glow::Texture, [x0, y0, x1, y1, to_x0, to_y0, to_x1, to_y1]: [i32; 8]) -> Result<(), String> {
-        let format = self.images.get(source.0).ok_or("no such texture")?.format;
+        let format = self.img(source.0).ok_or("no such texture")?.format;
         let depth = vulkan::aspect(format).contains(vk::ImageAspectFlags::DEPTH);
         let scalers = match self.scalers {
             Some(scalers) => scalers,
@@ -2445,10 +2807,13 @@ void main() {
         let floats = (format == vk::Format::D32_SFLOAT_S8_UINT) as i32;
         let values: [(&str, &[i32]); 4] = [("source", &[x0, y0, x1 - x0, y1 - y0]), ("size", &[width as i32, height as i32]), ("across", &[across as i32 * 64]), ("float_depth", &[floats])];
         let bytes = push_constants(&compute.constants, &values[..3 + depth as usize])?;
-        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        let (from_sampled, from_stencil, to_img) = {
+            let [Some(from), Some(to)] = [source, target].map(|texture| self.img(texture.0)) else { return Err("no such texture".to_owned()) };
+            (from.sampled, from.stencil, to.image)
+        };
         let scratch = self.scratch.as_ref().expect("made above").buffer;
         let image = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
-        let (sampled, stencil, nearest) = (image(from.sampled), image(from.stencil), [vk::DescriptorImageInfo::default().sampler(self.nearest)]);
+        let (sampled, stencil, nearest) = (image(from_sampled), image(from_stencil), [vk::DescriptorImageInfo::default().sampler(self.nearest)]);
         let buffer = [vk::DescriptorBufferInfo::default().buffer(scratch).range(size)];
         let mut writes = vec![
             vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&sampled),
@@ -2478,7 +2843,7 @@ void main() {
             self.device.device.cmd_dispatch(command, across, down, 1);
             self.recorder.cache.pushed = [None; 2];
             self.device.barrier(command);
-            self.device.device.cmd_copy_buffer_to_image(command, scratch, to.image, vk::ImageLayout::GENERAL, &regions);
+            self.device.device.cmd_copy_buffer_to_image(command, scratch, to_img, vk::ImageLayout::GENERAL, &regions);
             self.device.copied(command);
         }
         Ok(())
@@ -2486,10 +2851,11 @@ void main() {
 
     /// rectangles of an image copied into another of its format, each from x, y, to x, y, width, height.
     pub(super) fn copy_rects(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]]) -> Result<(), String> {
-        self.mark_depth_read(source.0);
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
-        self.recorder.end_pass(&self.device);
-        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        self.end_pass();
+        self.cow_materialize_alpha(source.0)?;
+        self.cow_detach_partial(target.0)?;
+        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0).and_then(|s| self.backings.get(s.backing)).map(|bk| &bk.image)) else { return Err("no such texture".to_owned()) };
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vulkan::aspect(from.format)).layer_count(1);
         let regions: Vec<_> = rects
             .iter()
@@ -2514,10 +2880,11 @@ void main() {
     /// rectangles of a colour image copied upside down into another, each
     /// from x, y, to x, y, width, height.
     pub(super) fn flip_rects(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]]) -> Result<(), String> {
-        self.mark_depth_read(source.0);
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
-        self.recorder.end_pass(&self.device);
-        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        self.end_pass();
+        self.cow_materialize_alpha(source.0)?;
+        self.cow_detach_partial(target.0)?;
+        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0).and_then(|s| self.backings.get(s.backing)).map(|bk| &bk.image)) else { return Err("no such texture".to_owned()) };
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let corners = |x0, y0, x1, y1| [vk::Offset3D { x: x0, y: y0, z: 0 }, vk::Offset3D { x: x1, y: y1, z: 1 }];
         let regions: Vec<_> = rects
@@ -2560,6 +2927,7 @@ void main() {
     }
 
     pub(super) fn purge_resident(&mut self) {
+        self.drain_free_backings();
         self.resident.purge(&mut self.recorder);
         self.partner_depth.clear();
         self.prev_color_only.clear();
@@ -2571,11 +2939,8 @@ void main() {
 
     pub(super) fn delete_texture(&mut self, texture: glow::Texture) {
         if self.recorder.pending_copies.iter().any(|c| c.dst == texture.0 || c.src == texture.0) {
-            self.recorder.flush_copies(&self.device);
+            self.flush_copies();
         }
-        self.depth_written_unread.remove(&texture.0);
-        self.depth_unread_streak.remove(&texture.0);
-        self.depth_ever_read.remove(&texture.0);
         self.partner_depth.remove(&texture.0);
         self.partner_depth.retain(|_, d| *d != texture.0);
         self.prev_color_only.remove(&texture.0);
@@ -2584,17 +2949,19 @@ void main() {
         self.no_tight_area.retain(|&(c, d)| c != Some(texture.0) && d != Some(texture.0));
         self.no_depth_ro.retain(|&(c, d)| c != Some(texture.0) && d != Some(texture.0));
         self.clears.retain(|(pending, ..)| *pending != texture.0);
-        if let Some(image) = self.images.remove(texture.0) {
-            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(image)));
+        if let Some(slot) = self.images.remove(texture.0) {
+            self.release_backing(slot.backing);
         }
     }
 
     pub(super) fn delete_framebuffer(&mut self, framebuffer: glow::Framebuffer) {
         if self.recorder.pass == Some(framebuffer.0) {
-            self.recorder.end_pass(&self.device);
+            self.end_pass();
         }
         if let Some(target) = self.targets.remove(framebuffer.0) {
-            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(target.framebuffer)));
+            if target.framebuffer != vk::Framebuffer::null() {
+                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(target.framebuffer)));
+            }
         }
     }
 
@@ -2646,13 +3013,7 @@ void main() {
             if self.recorder.pending_copies[0].dst == texture.0 {
                 self.recorder.pending_copies.clear();
             } else if self.recorder.pending_copies.iter().any(|c| c.src == texture.0) {
-                self.recorder.flush_copies(&self.device);
-            }
-        }
-        if matches!(kind, Kind::Depth(_)) {
-            if self.depth_written_unread.remove(&texture.0) && !self.depth_ever_read.contains(&texture.0) {
-                let st = self.depth_unread_streak.entry(texture.0).or_insert(0);
-                *st = st.saturating_add(1);
+                self.flush_copies();
             }
         }
         self.clears.retain(|(old, ..)| *old != texture.0);
@@ -2664,10 +3025,11 @@ void main() {
         if self.recorder.recorded == 0 {
             return Ok(());
         }
-        self.recorder.submit(&self.device)
+        self.submit_rec()
     }
 
     pub(super) fn finish(&mut self) -> Result<(), String> {
+        self.flush_copies();
         let serial = self.recorder.serial;
         self.recorder.wait(&self.device, serial)
     }
@@ -2675,8 +3037,10 @@ void main() {
     /// a screen's read back recorded, nothing waiting on it.
     pub(super) fn read_later(&mut self, texture: glow::Texture) -> Result<Read, String> {
         self.flush_clears(|pending| pending == texture.0);
-        self.recorder.end_pass(&self.device);
-        let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
+        self.end_pass();
+        self.cow_materialize_alpha(texture.0)?;
+        let bk_id = self.images.get(texture.0).ok_or("no such texture")?.backing;
+        let image = &mut self.backings.get_mut(bk_id).ok_or("no such backing")?.image;
         let extent = image.extent;
         let size = (extent.0 * extent.1 * 4) as u64;
         let staging = match self.spare.iter().position(|spare| spare.size == size) {
@@ -2692,7 +3056,8 @@ void main() {
     #[cfg(not(target_os = "android"))]
     pub(super) fn plane(&mut self, extent: (u32, u32), file: std::os::fd::OwnedFd, pitch: u32) -> Result<glow::Texture, String> {
         let image = self.device.plane_image(extent, file, pitch)?;
-        Ok(glow::NativeTexture(self.images.insert(image)))
+        let b = self.backings.insert(Backing { image, refs: 1, shareable: false });
+        Ok(glow::NativeTexture(self.images.insert(TexSlot { backing: b, alpha_one: false })))
     }
 
     pub(super) fn can_plane(&self) -> bool {
@@ -2723,17 +3088,19 @@ void main() {
     /// held before let go of.
     pub(super) fn draw_plane(&mut self, texture: glow::Texture, plane: glow::Texture) -> Result<Read, String> {
         if crate::prof::split() && self.recorder.recorded != 0 {
-            self.recorder.submit(&self.device)?;
+            self.submit_rec()?;
         }
         self.flush_clears(|pending| pending == texture.0);
-        self.recorder.end_pass(&self.device);
+        self.end_pass();
+        self.cow_materialize_alpha(texture.0)?;
         let command = self.recorder.command;
         for (texture, layout) in [(texture, None), (plane, Some(vk::ImageLayout::UNDEFINED))] {
-            let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
+            let bk_id = self.images.get(texture.0).ok_or("no such texture")?.backing;
+            let image = &mut self.backings.get_mut(bk_id).ok_or("no such backing")?.image;
             image.layout = layout.unwrap_or(image.layout);
             self.device.transition(command, image, vk::ImageLayout::GENERAL);
         }
-        let [Some(from), Some(to)] = [texture, plane].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        let [Some(from), Some(to)] = [texture, plane].map(|texture| self.img(texture.0)) else { return Err("no such texture".to_owned()) };
         let (from_img, to_img, extent) = (from.image, to.image, to.extent);
         let can_paint = self.device.paints
             && from.format == vk::Format::R8G8B8A8_UNORM
@@ -2751,9 +3118,9 @@ void main() {
                 Self::draw_copy(
                     &self.device,
                     &mut self.recorder,
-                    &mut self.images,
+                    &mut self.backings,
                     (paint, pass_dc, layout.pipeline, self.nearest),
-                    [texture, plane],
+                    [texture, plane].map(|t| self.images.get(t.0).expect("checked above").backing),
                     &[],
                     [0, 0, extent.0 as i32, extent.1 as i32],
                 )?;
@@ -2783,14 +3150,16 @@ void main() {
     }
 
     fn read_aspects(&mut self, texture: glow::Texture, aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {
-        let extent = self.images.get(texture.0).ok_or("no such texture")?.extent;
+        let extent = self.img(texture.0).ok_or("no such texture")?.extent;
         self.read_aspects_rect(texture, (0, 0, extent.0, extent.1), aspects)
     }
 
     fn read_aspects_rect(&mut self, texture: glow::Texture, rect: (u32, u32, u32, u32), aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {
         self.flush_clears(|pending| pending == texture.0);
-        self.recorder.end_pass(&self.device);
-        let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
+        self.end_pass();
+        self.cow_materialize_alpha(texture.0)?;
+        let bk_id = self.images.get(texture.0).ok_or("no such texture")?.backing;
+        let image = &mut self.backings.get_mut(bk_id).ok_or("no such backing")?.image;
         let (x, y, width, height) = rect;
         if width == 0 || height == 0 || x.checked_add(width).is_none_or(|end| end > image.extent.0)
             || y.checked_add(height).is_none_or(|end| end > image.extent.1) {
@@ -2819,7 +3188,7 @@ void main() {
 
     /// a colour texture's pixels and size.
     pub(super) fn extent(&self, texture: glow::Texture) -> Result<(u32, u32), String> {
-        Ok(self.images.get(texture.0).ok_or("no such texture")?.extent)
+        Ok(self.img(texture.0).ok_or("no such texture")?.extent)
     }
 
     pub(super) fn can_share(&self) -> Option<([u8; 16], [u8; 16])> {
@@ -2875,15 +3244,17 @@ void main() {
     /// is done with the last copy when it said so.
     pub(super) fn share(&mut self, texture: glow::Texture, slot: usize, gl_done: bool) -> Result<(), String> {
         let (ready, done) = self.copy_shared(texture, slot, false)?;
-        self.recorder.submit_with(&self.device, gl_done.then_some(done), Some(ready))
+        self.submit_rec_with(gl_done.then_some(done), Some(ready))
     }
 
     /// the copy into the slot's shared image recorded, the image handed to
     /// another driver's queue after where `foreign`; its semaphores.
     fn copy_shared(&mut self, texture: glow::Texture, slot: usize, foreign: bool) -> Result<(vk::Semaphore, vk::Semaphore), String> {
         self.flush_clears(|pending| pending == texture.0);
-        self.recorder.end_pass(&self.device);
-        let (Some(source), Some((target, ready, done))) = (self.images.get_mut(texture.0), self.shared[slot].as_mut()) else { return Err("no such texture".to_owned()) };
+        self.end_pass();
+        self.cow_materialize_alpha(texture.0)?;
+        let src_b = self.images.get(texture.0).ok_or("no such texture")?.backing;
+        let (Some(source), Some((target, ready, done))) = (self.backings.get_mut(src_b).map(|bk| &mut bk.image), self.shared[slot].as_mut()) else { return Err("no such texture".to_owned()) };
         let command = self.recorder.command;
         self.device.transition(command, source, vk::ImageLayout::GENERAL);
         if foreign {
@@ -2968,26 +3339,24 @@ void main() {
                 return Err(error);
             }
         }
-        self.recorder.submit_with(&self.device, gl_done.map(|_| done), Some(ready))?;
+        self.submit_rec_with(gl_done.map(|_| done), Some(ready))?;
         self.device.sync_file(ready)
     }
 
     pub(super) fn picture(&mut self, texture: glow::Texture) -> Result<(Vec<u8>, (u32, u32)), String> {
-        let extent = self.images.get(texture.0).ok_or("no such texture")?.extent;
+        let extent = self.img(texture.0).ok_or("no such texture")?.extent;
         Ok((self.read(texture, 4)?, extent))
     }
 
     /// a depth texture as GL's read_depth gives it: d24 | stencil << 24, little-endian words.
     pub(super) fn read_depth(&mut self, texture: glow::Texture) -> Result<Vec<u8>, String> {
-        self.mark_depth_read(texture.0);
-        let extent = self.images.get(texture.0).ok_or("no such texture")?.extent;
+        let extent = self.img(texture.0).ok_or("no such texture")?.extent;
         self.read_depth_rect(texture, (0, 0, extent.0, extent.1))
     }
 
     /// a rectangle of a depth texture packed as d24 | stencil << 24, little-endian words.
     pub(super) fn read_depth_rect(&mut self, texture: glow::Texture, rect: (u32, u32, u32, u32)) -> Result<Vec<u8>, String> {
-        self.mark_depth_read(texture.0);
-        let image = self.images.get(texture.0).ok_or("no such texture")?;
+        let image = self.img(texture.0).ok_or("no such texture")?;
         let (float, extent) = (image.format == vk::Format::D32_SFLOAT_S8_UINT, image.extent);
         // floats rounded to 24 bits a pixel at a time are slow on the CPU
         if float {
@@ -3189,7 +3558,7 @@ void main() {
             !self.recorder.pending_copies.is_empty() ||
             (self.recorder.pass.is_some() && self.recorder.pass_had_shadow != job.shadow.is_some())
         ) {
-            self.recorder.submit(&self.device)?;
+            self.submit_rec()?;
         }
         let viewport = match &job.geometry {
             Submit::Triangles { viewport, .. } | Submit::Shaded { viewport, .. } => *viewport,
@@ -3200,6 +3569,9 @@ void main() {
         if let Some(texture) = job.shadow {
             self.atomic(texture.0)?;
         }
+        // Ring allocation or a new lookup table can close the recorder
+        // before the draw begins. Resolve all deferred copies first.
+        self.flush_copies();
         let device = &self.device;
         if let Some((id, bytes)) = &job.tables {
             self.last_tables = Some((*id, bytes.clone()));
@@ -3505,7 +3877,7 @@ void main() {
         }
 
         let target = self.targets.get(target_id).ok_or("no such framebuffer")?;
-        let (pass, framebuffer, extent, color, depth) = (target.pass, target.framebuffer, target.extent, target.color, target.depth);
+        let (pass, extent, color, depth) = (target.pass, target.extent, target.color, target.depth);
         let baked = Baked { blend: job.blend.map(|(config, _)| config), color_mask: job.color_mask, depth_only: color.is_none() };
         let pipeline = self.pipeline(job.program.0, baked, pass, key)?;
         let area_miss = self.recorder.pass == Some(target_id) && {
@@ -3538,20 +3910,19 @@ void main() {
         if self.clears.iter().any(|(texture, ..)| sampled().any(|bound| bound == *texture)) {
             self.flush_clears(|texture| sampled().any(|bound| bound == texture));
         }
+        // Materialize alpha_one on any 3D-sampled texture before beginning or binding into a 3D pass.
+        for tex in sampled() {
+            if self.slot_alpha_one(tex) {
+                self.cow_materialize_alpha(tex)?;
+            }
+        }
         // a long run of draws goes to the GPU between passes, as GL's drivers
         // send theirs, to be drawn while the rest are recorded
         if self.recorder.pass.is_none() && self.recorder.recorded >= SUBMIT_DRAWS {
-            self.recorder.submit(&self.device)?;
+            self.submit_rec()?;
         }
         self.recorder.recorded += 1;
-        let device = &self.device;
-        let dynamic = device.dynamic.as_ref().ok_or("no extended dynamic state")?;
-        let push = device.push.as_ref().ok_or("no push descriptors")?;
-        let command = self.recorder.command;
         let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
-        if self.recorder.pass.is_none() && !self.recorder.pending_copies.is_empty() {
-            self.recorder.flush_copies(&self.device);
-        }
         if self.recorder.pass.is_none() {
             // what is cleared first need not be loaded
             let mut values = [vk::ClearValue::default(); 2];
@@ -3608,28 +3979,16 @@ void main() {
                 if cleared[0] { 1u8 } else if want_dc { 2u8 } else { 0u8 },
                 if cleared[1] { 1u8 } else { 0u8 },
             ];
-            for tex in sampled() {
-                if self.images.get(tex).is_some_and(|img| img.sampled != img.view) {
-                    self.depth_written_unread.remove(&tex);
-                    self.depth_unread_streak.remove(&tex);
-                    self.depth_ever_read.insert(tex);
+            if let Some(c) = color {
+                if cleared[0] || (want_dc && render_area == whole) {
+                    self.cow_detach_overwrite(c)?;
+                } else {
+                    self.cow_detach_partial(c)?;
                 }
             }
-            if let Some(d) = depth {
-                if !cleared[1] && self.images.get(d).is_some_and(|img| img.sampled != img.view) {
-                    self.depth_written_unread.remove(&d);
-                    self.depth_unread_streak.remove(&d);
-                    self.depth_ever_read.insert(d);
-                }
-            }
-            let depth_ro = device.caps.store_op_none && depth.is_some() && !cleared[1] && !writes_ds && !self.no_depth_ro.contains(&(color, depth));
-            let depth_dc = false;
-            let depth_store: u8 = if depth_ro { 1 } else if depth_dc { 2 } else { 0 };
-            if let Some(d) = depth {
-                if writes_ds || cleared[1] {
-                    self.depth_written_unread.insert(d);
-                }
-            }
+            let framebuffer = self.resolve_target_fb(target_id)?;
+            let depth_ro = self.device.caps.store_op_none && depth.is_some() && !cleared[1] && !writes_ds && !self.no_depth_ro.contains(&(color, depth));
+            let depth_store = u8::from(depth_ro);
             let pass = match ((load_key, depth_store), self.clearing.get(&(pass, load_key, depth_store))) {
                 (([0, 0], 0), _) => pass,
                 (_, Some(&pass)) => pass,
@@ -3642,20 +4001,16 @@ void main() {
                     });
                     let stores = [
                         vk::AttachmentStoreOp::STORE,
-                        match depth_store {
-                            1 => vk::AttachmentStoreOp::NONE,
-                            2 => vk::AttachmentStoreOp::DONT_CARE,
-                            _ => vk::AttachmentStoreOp::STORE,
-                        },
+                        if depth_ro { vk::AttachmentStoreOp::NONE } else { vk::AttachmentStoreOp::STORE },
                     ];
-                    let made = device.pass_with_ops(formats.0, formats.1, loads, stores)?;
+                    let made = self.device.pass_with_ops(formats.0, formats.1, loads, stores)?;
                     self.clearing.insert((pass, load_key, depth_store), made);
                     made
                 }
             };
             let values = if color.is_none() { &values[1..] } else { &values[..] };
             let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(render_area).clear_values(values);
-            unsafe { device.device.cmd_begin_render_pass(command, &info, vk::SubpassContents::INLINE) };
+            unsafe { self.device.device.cmd_begin_render_pass(self.recorder.command, &info, vk::SubpassContents::INLINE) };
             self.recorder.pass = Some(target_id);
             self.recorder.pass_area = render_area;
             self.recorder.pass_depth_ro = depth_ro;
@@ -3674,6 +4029,10 @@ void main() {
                 );
             }
         }
+        let device = &self.device;
+        let dynamic = device.dynamic.as_ref().ok_or("no extended dynamic state")?;
+        let push = device.push.as_ref().ok_or("no push descriptors")?;
+        let command = self.recorder.command;
         if orig_depth.is_some() || job.depth.is_some() || writes_ds || job.stencil.is_some() {
             if !self.recorder.pass_used_depth {
                 if let Some(pair) = self.recorder.pass_promoted {
@@ -3707,7 +4066,7 @@ void main() {
         let mut image_infos = [([vk::DescriptorImageInfo::default()], [vk::DescriptorImageInfo::default()]); 7];
         let mut changed = [false; 7];
         for (unit, (texture, sampler)) in job.bound.iter().map(|&(texture, sampler)| (texture, sampler)).chain(job.cube.map(|(texture, sampler)| (texture, Some(sampler)))).enumerate() {
-            let view = self.images.get(texture.0).ok_or("no such bound texture")?.sampled;
+            let view = self.images.get(texture.0).and_then(|s| self.backings.get(s.backing)).ok_or("no such bound texture")?.image.sampled;
             let sampler = sampler.and_then(|sampler| self.samplers.get(sampler.0).copied()).unwrap_or(self.nearest);
             if cache.images[unit] != Some((view, sampler)) {
                 cache.images[unit] = Some((view, sampler));
@@ -3717,7 +4076,7 @@ void main() {
         }
         let shadow_info = match job.shadow {
             Some(texture) => {
-                let view = self.images.get(texture.0).ok_or("no such shadow texture")?.atomic;
+                let view = self.images.get(texture.0).and_then(|s| self.backings.get(s.backing)).ok_or("no such shadow texture")?.image.atomic;
                 (cache.shadow != Some(view)).then(|| {
                     cache.shadow = Some(view);
                     [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]
@@ -3897,7 +4256,7 @@ void main() {
         }
         self.recorder.stand_in += job.stand_in;
         if self.recorder.stand_in > super::STAND_IN_PIXELS {
-            self.recorder.submit(&self.device)?;
+            self.submit_rec()?;
         }
         SHARED.give(job.uniforms);
         match job.geometry {
@@ -3960,7 +4319,12 @@ impl Drop for VkExec {
                 device.device.destroy_shader_module(module, None);
             }
             for target in self.targets.drain() {
-                device.device.destroy_framebuffer(target.framebuffer, None);
+                if target.framebuffer != vk::Framebuffer::null() {
+                    device.device.destroy_framebuffer(target.framebuffer, None);
+                }
+            }
+            for (_, fb) in self.target_fbs.drain() {
+                device.device.destroy_framebuffer(fb, None);
             }
             self.resident.destroy(&self.device);
             for (_, pass) in self.clearing.drain() {
@@ -4016,9 +4380,8 @@ impl Drop for VkExec {
             }
             self.device.destroy_image(image);
         }
-        let images: Vec<Image> = self.images.drain().collect();
-        for image in images {
-            self.device.destroy_image(image);
+        for bk in self.backings.drain() {
+            self.device.destroy_image(bk.image);
         }
         for buffer in [&self.vertices, &self.uniforms, &self.shading, &self.inputs, &self.indices, &self.tables, &self.staging].map(|ring| &ring.buffer).into_iter().chain(&self.readback).chain(&self.spare).chain(&self.scratch) {
             self.device.destroy_buffer(buffer);
@@ -4075,14 +4438,143 @@ mod tests {
     }
 
     #[test]
+    fn lm9_cow_alias_chain_matches_non_cow_exact_pixels() {
+        let Ok(mut vk) = VkExec::new() else { return };
+        if !vk.device.paints { return; }
+        let run_chain = |vk: &mut VkExec, shareable: bool| -> (Vec<u8>, Vec<u8>) {
+            let prog = vk.compute(super::super::sources::TRANSFER_SOURCE).unwrap();
+            let mk = |vk: &mut VkExec, w: u32, h: u32| {
+                let t = vk.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+                if !shareable {
+                    let b = vk.images.get(t.0).unwrap().backing;
+                    vk.backings.get_mut(b).unwrap().shareable = false;
+                }
+                t
+            };
+            let t47 = mk(vk, 64, 32);
+            let t73 = mk(vk, 64, 32);
+            let t76 = mk(vk, 64, 32);
+            let t77 = mk(vk, 16, 32);
+            let t71 = mk(vk, 64, 32);
+            let t80 = mk(vk, 64, 32);
+            let t81 = mk(vk, 64, 32);
+            let t84 = mk(vk, 128, 32);
+            vk.upload(t84, &vec![99; 128 * 32 * 4]).unwrap();
+            let disp = |vk: &mut VkExec, src: glow::Texture, dst: glow::Texture, area: [i32; 4], in_f: i32, out_f: i32, src_h: i32, out_h: i32, src_col: i32, tgt_row: i32| {
+                let sz = [area[2], area[3]];
+                let sc = [1, 1];
+                let values: [(&str, &[i32]); 11] = [
+                    ("target_column", &[area[0]]), ("size", &sz), ("scale", &sc), ("input_height", &[area[3]]), ("output_height", &[out_h]),
+                    ("flip", &[0]), ("input_format", &[in_f]), ("output_format", &[out_f]),
+                    ("source_row", &[0]), ("source_column", &[src_col]), ("target_row", &[tgt_row]),
+                ];
+                let mut v = values.to_vec();
+                let sh = [src_h];
+                v.push(("source_height", &sh));
+                vk.dispatch(prog, [src, dst], &v, (area[2] as u32 / 8, area[3] as u32 / 8), area).unwrap();
+            };
+            let mut p1 = vec![0u8; 64 * 32 * 4];
+            let mut p2 = vec![0u8; 64 * 32 * 4];
+            for y in 0..32u32 {
+                for x in 0..64u32 {
+                    let i = ((y * 64 + x) * 4) as usize;
+                    p1[i..i + 4].copy_from_slice(&[(x * 3) as u8, (y * 7) as u8, 42, 77]);
+                    p2[i..i + 4].copy_from_slice(&[200u8.wrapping_sub(x as u8 * 2), 10 + (y as u8 * 5), 180, 33]);
+                }
+            }
+            // Frame 1 & Frame 2 to exercise pooling + reuse + alpha_one forwarding + 16x16 load=DC
+            for iter in 0..2 {
+                if iter == 1 {
+                    for b in &mut p1 { *b = b.wrapping_add(17); }
+                    for b in &mut p2 { *b = b.wrapping_add(29); }
+                }
+                vk.upload(t47, &p1).unwrap();
+                disp(vk, t47, t73, [0, 0, 64, 32], 0, 1, 32, 32, 0, 0);
+                assert_eq!(vk.img(t47.0).unwrap().image == vk.img(t73.0).unwrap().image, shareable);
+                disp(vk, t73, t84, [0, 0, 48, 32], 1, 1, 32, 32, 0, 0);
+                disp(vk, t47, t76, [0, 0, 64, 32], 0, 0, 32, 32, 0, 0);
+                disp(vk, t76, t77, [0, 0, 16, 32], 0, 0, 32, 32, 0, 0);
+                // The second pass overwrites the source while its aliases remain live.
+                vk.upload(t47, &p2).unwrap();
+                disp(vk, t47, t76, [0, 0, 64, 32], 0, 0, 32, 32, 0, 0);
+                // Stitch 16 + 48 into t71
+                disp(vk, t77, t71, [0, 0, 16, 32], 0, 0, 32, 32, 0, 0);
+                disp(vk, t76, t71, [16, 0, 48, 32], 0, 0, 32, 32, 16, 0);
+                disp(vk, t71, t80, [0, 0, 64, 32], 0, 0, 32, 32, 0, 0);
+                disp(vk, t80, t81, [0, 0, 64, 32], 0, 1, 32, 32, 0, 0);
+                disp(vk, t81, t84, [48, 0, 64, 32], 1, 1, 32, 32, 0, 0);
+            }
+            // Direct readback must materialize the implicit opaque channel.
+            let (out84, _) = vk.picture(t84).unwrap();
+            let (out73, _) = vk.picture(t73).unwrap();
+            for t in [t47, t73, t76, t77, t71, t80, t81, t84] {
+                vk.delete_texture(t);
+            }
+            for row in out84.chunks_exact(128 * 4) {
+                assert!(row[112 * 4..].iter().all(|&c| c == 99));
+            }
+            for (src, dst) in p1.chunks_exact(4).zip(out73.chunks_exact(4)) {
+                assert_eq!(dst, [src[0], src[1], src[2], 255]);
+            }
+            (out84, out73)
+        };
+        let (ref84, ref73) = run_chain(&mut vk, false);
+        let (cow84, cow73) = run_chain(&mut vk, true);
+        assert_eq!(ref84, cow84, "stitched output");
+        assert_eq!(ref73, cow73, "opaque alias readback");
+        eprintln!("CoW: verified alias, stitched pixels, untouched border and opaque readback");
+    }
+
+    #[test]
+    fn lm_cow_partial_write_purge_and_opaque_fallback() {
+        let Ok(mut vk) = VkExec::new() else { return };
+        if !vk.device.paints { return; }
+        let prog = vk.compute(super::super::sources::TRANSFER_SOURCE).unwrap();
+        let src = vk.texture(vk::Format::R8G8B8A8_UNORM, (16, 16)).unwrap();
+        let dst = vk.texture(vk::Format::R8G8B8A8_UNORM, (16, 16)).unwrap();
+        let original = [9, 8, 7, 6].repeat(16 * 16);
+        let mut expected = [9, 8, 7, 255].repeat(16 * 16);
+        vk.upload(src, &original).unwrap();
+        let transfer = |v: &mut VkExec| {
+            let values: [(&str, &[i32]); 12] = [
+                ("input_format", &[0]), ("output_format", &[1]), ("scale", &[1, 1]), ("flip", &[0]),
+                ("size", &[16, 16]), ("source_row", &[0]), ("source_column", &[0]), ("target_row", &[0]),
+                ("target_column", &[0]), ("source_height", &[16]), ("input_height", &[16]), ("output_height", &[16]),
+            ];
+            v.dispatch(prog, [src, dst], &values, (2, 2), [0, 0, 16, 16]).unwrap();
+        };
+        transfer(&mut vk);
+        assert_eq!(vk.free_backings.len(), 1);
+        assert_eq!(vk.img(src.0).unwrap().image, vk.img(dst.0).unwrap().image);
+        vk.purge_resident();
+        assert!(vk.free_backings.is_empty());
+        vk.upload_to(dst, 0, 0, (3, 2, 1, 1), &[1, 2, 3, 4]).unwrap();
+        expected[140..144].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(vk.picture(dst).unwrap().0, expected);
+        assert_eq!(vk.picture(src).unwrap().0, original);
+
+        // Simulate a driver which could not create the opaque paint pipeline.
+        let opaque = vk.plane_copy_opaque_program().unwrap();
+        let paint = vk.computes.get_mut(opaque.0).unwrap().paint.take();
+        transfer(&mut vk);
+        assert_ne!(vk.img(src.0).unwrap().image, vk.img(dst.0).unwrap().image);
+        vk.computes.get_mut(opaque.0).unwrap().paint = paint;
+        assert_eq!(vk.picture(dst).unwrap().0, [9, 8, 7, 255].repeat(16 * 16));
+        vk.delete_texture(src);
+        vk.delete_texture(dst);
+        assert!(vk.free_backings.is_empty());
+        eprintln!("CoW: verified partial write, memory purge and opaque fallback");
+    }
+
+    #[test]
     fn afbc_drops_storage_and_lazy_upgrades_cleanly() {
         let Ok(mut vk) = VkExec::new() else { return };
         if !vk.device.paints { return; }
         let tex = vk.texture(vk::Format::R8G8B8A8_UNORM, (32, 32)).unwrap();
-        assert!(!vk.images.get(tex.0).unwrap().has_storage, "RGBA8 attachment must omit STORAGE when paints=true");
+        assert!(!vk.img(tex.0).unwrap().has_storage, "RGBA8 attachment must omit STORAGE when paints=true");
         vk.clear(tex, Kind::Color(crate::format::ColorFormat::Rgba8), &[255, 30, 20, 10]);
         vk.ensure_storage(tex.0).unwrap();
-        assert!(vk.images.get(tex.0).unwrap().has_storage, "ensure_storage must upgrade image");
+        assert!(vk.img(tex.0).unwrap().has_storage, "ensure_storage must upgrade image");
         let (got, _) = vk.picture(tex).unwrap();
         assert_eq!(&got[..4], &[10, 20, 30, 255], "ensure_storage must preserve contents");
     }
@@ -4128,7 +4620,7 @@ mod tests {
                     let compute = vk.computes.get(ref_prog.0).unwrap();
                     let layout = vk.compute_layout.as_ref().unwrap();
                     let (paint, (_, pass, _)) = (compute.paint.as_ref().unwrap(), vk.painter.unwrap());
-                    VkExec::draw_copy(&vk.device, &mut vk.recorder, &mut vk.images, (paint, pass, layout.pipeline, vk.nearest), [src, dst_ref], vals, [0, 0, w as i32, h as i32]).unwrap();
+                    VkExec::draw_copy(&vk.device, &mut vk.recorder, &mut vk.backings, (paint, pass, layout.pipeline, vk.nearest), [src, dst_ref].map(|t| vk.images.get(t.0).unwrap().backing), vals, [0, 0, w as i32, h as i32]).unwrap();
                     let (got, _) = vk.picture(dst_dir).unwrap();
                     let (want, _) = vk.picture(dst_ref).unwrap();
                     assert_eq!(got, want, "direct_fragment mismatch for input={input} output={output} flip={flip}");
