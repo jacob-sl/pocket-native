@@ -8456,10 +8456,13 @@ impl Gles {
             let sources = sources.map(|source| source.is_some());
             let (mut constants, mut lighting) = fragment_constants(r, enabled, split, sources, depth_flags, writes_depth, draw.lighting.map(|_| &words[LIGHTING_BASE..]));
             let sec_mask = if draw.lighting.is_some() { sources::combiner_secondary_mask(&constants) & 7 } else { 7 };
-            match draw.lighting {
+            let opt_layout = match draw.lighting {
                 Some(lighting) => lighting.pack_opt_tail(&mut words, metrics, sec_mask),
-                None => words.resize(UNIFORM_WORDS, 0),
-            }
+                None => {
+                    words.resize(UNIFORM_WORDS, 0);
+                    crate::lighting::OptLayout::default()
+                }
+            };
             if constants[26] != 0 && !lighting.is_empty() {
                 let mut effective = if (words[UNIFORM_WORDS - 3] & 1) == 0 { 2 } else { 6 };
                 if effective == 6 {
@@ -8490,7 +8493,7 @@ impl Gles {
             }
             let base_len = lighting.len();
             let spot_layout = vulkan() && constants[26] & 68 == 68
-                && sources::specialize_spots(&mut lighting, words[UNIFORM_WORDS - 4], words[UNIFORM_WORDS - 1]);
+                && sources::specialize_allin(&mut lighting, opt_layout, true);
             // what the manifest keeps of the draw, for a later run to work
             // the program out from again
             let flags = enabled | split << 4 | sources.into_iter().enumerate().map(|(unit, source)| (source as u32) << (8 + unit)).sum::<u32>() | depth_flags << 12 | (writes_depth as u32) << 16 | (draw.lighting.is_some() as u32) << 17;

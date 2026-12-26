@@ -218,6 +218,20 @@ pub(crate) struct TableMetrics {
     pub(crate) d0_zero_neg: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OptLayout {
+    pub active: u8,
+    pub dir_mask: u8,
+    pub dist_mask: u8,
+    pub amb_mask: u8,
+    pub diff_mask: u8,
+    pub shad_mask: u8,
+    pub sp0_mask: u8,
+    pub sp1_mask: u8,
+    pub spot_nibbles: u32,
+    pub dist_nibbles: u32,
+}
+
 pub(crate) struct LightingProfStats {
     pub(crate) n_raw: u8,
     pub(crate) n_active: u8,
@@ -537,7 +551,7 @@ impl Lighting {
 
     /// 132 words appended to the Draw UBO: 8 compacted OptLight entries
     /// (4 vec4 contiguous per active light: pb, sp, cull, col) + 1 metadata uvec4.
-    pub(crate) fn pack_opt_tail(&self, words: &mut Vec<u32>, metrics: Option<&TableMetrics>, sec_mask: u8) {
+    pub(crate) fn pack_opt_tail(&self, words: &mut Vec<u32>, metrics: Option<&TableMetrics>, sec_mask: u8) -> OptLayout {
         let mut active = 0u32;
         let mut hw_lut_ok = metrics.is_some();
         if let Some(m) = metrics {
@@ -551,6 +565,8 @@ impl Lighting {
         let mut packed = [[0u32; 16]; 8];
         let mut dir_mask: u32 = 0;
         let mut spot_nibbles: u32 = 0xFFFF_FFFF;
+        let mut dist_nibbles: u32 = 0xFFFF_FFFF;
+        let mut layout = OptLayout { spot_nibbles: 0xFFFF_FFFF, dist_nibbles: 0xFFFF_FFFF, ..OptLayout::default() };
         let mut all_8bit = true;
         let fits_8bit = |c: u32| ((c >> 20) & 0x3FF) <= 255 && ((c >> 10) & 0x3FF) <= 255 && (c & 0x3FF) <= 255;
         let c10_to_c8 = |c: u32| ((c >> 20) & 0xFF) | (((c >> 10) & 0xFF) << 8) | ((c & 0xFF) << 16);
@@ -611,10 +627,20 @@ impl Lighting {
             if light.spotlight {
                 spot_nibbles = (spot_nibbles & !(0xFu32 << (active * 4))) | ((light.number as u32 & 7) << (active * 4));
             }
+            if light.distance.is_some() {
+                dist_nibbles = (dist_nibbles & !(0xFu32 << (active * 4))) | ((light.number as u32 & 7) << (active * 4));
+                layout.dist_mask |= 1 << active;
+            }
             let p = if light.directional { light.direction } else { light.position };
             if light.directional {
                 dir_mask |= 1 << active;
+                layout.dir_mask |= 1 << active;
             }
+            if c_diff != 0 { layout.diff_mask |= 1 << active; }
+            if c_amb != 0 { layout.amb_mask |= 1 << active; }
+            if light.shadowed { layout.shad_mask |= 1 << active; }
+            if mask_c10(c_sp0) != 0 { layout.sp0_mask |= 1 << active; }
+            if mask_c10(c_sp1) != 0 { layout.sp1_mask |= 1 << active; }
             if (c_sp0 >> 20) & 1023 != 0 { dir_mask |= 1 << 8; }
             if (c_sp0 >> 10) & 1023 != 0 { dir_mask |= 1 << 9; }
             if c_sp0 & 1023 != 0 { dir_mask |= 1 << 10; }
@@ -647,6 +673,10 @@ impl Lighting {
         }
         let rr_u16 = metrics.map_or(0u32, |m| (m.rr_min_sq.clamp(0.0, 0.9999) * 65535.0).floor() as u32);
         words.extend([active, (hw_lut_ok as u32) | (rr_u16 << 16), dir_mask, spot_nibbles]);
+        layout.active = active as u8;
+        layout.spot_nibbles = spot_nibbles;
+        layout.dist_nibbles = dist_nibbles;
+        layout
     }
 
     /// Pure diagnostic breakdown of active lights for opt-in telemetry.
