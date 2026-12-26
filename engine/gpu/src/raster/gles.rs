@@ -6755,6 +6755,28 @@ impl Gles {
                 let _ = write!(line, "reinterpret src={source_shape:?} dst={target_shape:?} tiled={target_tiled},{source_tiled} delta={delta} rows={from}..{to} q={},{},{},{}", o.qx, o.qy, s.qx, s.qy);
             });
         }
+        let finish = |surfaces: &mut [Surface]| {
+            let o = &mut surfaces[other];
+            (o.dirty, o.checked, o.stale, o.lost, o.picture, o.uniform_clear, o.border_clear) = (left, false, true, true, None, None, None);
+            let s = &mut surfaces[index];
+            (s.dirty, s.picture, s.version, s.uniform_clear, s.border_clear) = (Some(merged), None, next_version(), None, None);
+        };
+        // The larger surfaces are handled on the GL thread. Match the exact
+        // downsampled rows as well as the target before bypassing the twins.
+        #[cfg(feature = "vulkan")]
+        if bigger && vulkan()
+            && source_shape == [256, 416, 4, 0] && target_shape == [128, 416, 4, 0]
+            && (source_tiled, target_tiled, delta) == (1, 0, 0)
+            && (o.qx, o.qy, s.qx, s.qy) == (4, 8, 8, 8)
+            && (read_from, read_to, from, to) == (0, 208, 0, 416)
+        {
+            flush_clears(Some(source));
+            flush_clears(Some(target));
+            if vk(|vk| vk.scaled_alias(source, target))? {
+                finish(&mut self.surfaces);
+                return Ok(true);
+            }
+        }
         let program = match self.reinterpreter {
             Some(program) => program,
             None => {
@@ -6811,10 +6833,7 @@ impl Gles {
         if bigger {
             self.up_from_native(index, &[(from, to)]);
         }
-        let o = &mut self.surfaces[other];
-        (o.dirty, o.checked, o.stale, o.lost, o.picture, o.uniform_clear, o.border_clear) = (left, false, true, true, None, None, None);
-        let s = &mut self.surfaces[index];
-        (s.dirty, s.picture, s.version, s.uniform_clear, s.border_clear) = (Some(merged), None, next_version(), None, None);
+        finish(&mut self.surfaces);
         Ok(true)
     }
 

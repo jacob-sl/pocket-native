@@ -2172,6 +2172,47 @@ void main() {
         Ok(program)
     }
 
+    /// A linear RGBA8 alias of the first 208 tiled rows. Each 2x2 output
+    /// square selects one native pixel. The 2:1 vertical reduction samples
+    /// the odd source row, counting from the bottom (SCALE_COLOR_COMPUTE_SOURCE).
+    /// Queue a normal copy so later writes can cover it in whole or in part.
+    pub(super) fn scaled_alias(&mut self, source: glow::Texture, target: glow::Texture) -> Result<bool, String> {
+        if !self.device.paints || source == target || ![source, target].iter().all(|t|
+            self.images.get(t.0).is_some_and(|i| i.extent == (256, 832) && i.format == vk::Format::R8G8B8A8_UNORM)
+        ) {
+            return Ok(false);
+        }
+        const KEY: [i32; 5] = [-5, 0, 0, 0, 0];
+        let program = if let Some(&cached) = self.transfers.get(&KEY) {
+            cached
+        } else {
+            let gl = r#"#version 310 es
+precision highp float;
+precision highp int;
+precision highp image2D;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform readonly image2D source;
+layout(binding = 1, rgba8) uniform writeonly image2D target;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    int i = (at.y >> 1) * 128 + (at.x >> 1);
+    int x = ((i >> 6) & 31) * 8 + (i & 1) + ((i >> 1) & 2) + ((i >> 2) & 4);
+    int y = (i >> 11) * 8 + ((i >> 1) & 1) + ((i >> 2) & 2) + ((i >> 3) & 4);
+    vec4 texel = imageLoad(source, ivec2(x, 831 - 2 * y));
+    imageStore(target, ivec2(at.x, 831 - at.y), texel);
+}
+"#;
+            let program = self.compute(gl)?;
+            self.transfers.insert(KEY, program);
+            program
+        };
+        if self.computes.get(program.0).is_none_or(|c| c.paint.is_none()) {
+            return Ok(false);
+        }
+        self.dispatch(program, [source, target], &[], (32, 104), [0, 0, 256, 832])?;
+        Ok(true)
+    }
+
     /// a compute shader run over groups, reading images[0] and writing area,
     /// x, y, width and height, of images[1].
     pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32), area: [i32; 4]) -> Result<(), String> {
@@ -4282,6 +4323,53 @@ mod tests {
                 });
                 assert_eq!(expected.iter().zip(&got).position(|(a, b)| a != b), None, "format {sf}, tiled {tt}/{st}");
             }
+        }
+    }
+
+    #[test]
+    fn lm_scaled_alias_matches_native_roundtrip_and_partial_overwrites() {
+        let mut e = match VkExec::new() {
+            Ok(exec) => exec,
+            Err(err) => return eprintln!("no Vulkan here, skipped: {err}"),
+        };
+        if !e.device.paints { return; }
+        let [src, native, alias, reference, dst, strip] =
+            [(256, 832), (256, 416), (128, 416), (256, 832), (256, 832), (256, 832)]
+                .map(|extent| e.texture(vk::Format::R8G8B8A8_UNORM, extent).unwrap());
+        let pattern: Vec<u8> = (0..256 * 832u32).flat_map(|i| i.wrapping_mul(0xA370BA79).to_le_bytes()).collect();
+        e.upload(src, &pattern).unwrap();
+        e.upload(strip, &vec![93; pattern.len()]).unwrap();
+        assert!(!e.scaled_alias(src, alias).unwrap());
+        assert!(!e.scaled_alias(src, src).unwrap());
+        e.blit(src, native, &[[0, 416, 256, 832, 0, 208, 256, 416]]).unwrap();
+        let prog = e.compute(REINTERPRET_SOURCE).unwrap();
+        let values: [(&str, &[i32]); 5] = [
+            ("target_shape", &[128, 416, 4, 0]), ("source_shape", &[256, 416, 4, 0]),
+            ("tiled", &[0, 1]), ("delta", &[0]), ("rows", &[0, 416]),
+        ];
+        e.dispatch(prog, [native, alias], &values, (16, 52), [0, 0, 128, 416]).unwrap();
+        e.blit(alias, reference, &[[0, 0, 128, 416, 0, 0, 256, 832]]).unwrap();
+        let mut expected = e.read(reference, 4).unwrap();
+        for count in 0..=2 {
+            e.upload(dst, &vec![17; pattern.len()]).unwrap();
+            assert!(e.scaled_alias(src, dst).unwrap());
+            for (x, w) in [(0, 16), (16, 240)].into_iter().take(count) {
+                let values: [(&str, &[i32]); 12] = [
+                    ("input_format", &[0]), ("output_format", &[0]), ("scale", &[1, 1]), ("flip", &[0]),
+                    ("size", &[w, 832]), ("source_row", &[0]), ("source_column", &[0]), ("target_row", &[0]),
+                    ("target_column", &[x]), ("source_height", &[832]), ("input_height", &[832]), ("output_height", &[832]),
+                ];
+                e.dispatch(prog, [strip, dst], &values, (w as u32 / 8, 104), [x, 0, w, 832]).unwrap();
+                for row in expected.chunks_exact_mut(256 * 4) {
+                    row[x as usize * 4..(x + w) as usize * 4].fill(93);
+                }
+            }
+            let pending = &e.recorder.pending_copies;
+            assert_eq!(pending.len(), count + 1);
+            assert_eq!(rect_covered_by(pending[0].area, &pending[1..]), count == 2);
+            let got = e.read(dst, 4).unwrap();
+            assert_eq!(got.len(), expected.len());
+            assert_eq!(got.iter().zip(&expected).position(|(a, b)| a != b), None, "{count} strips");
         }
     }
 
