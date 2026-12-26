@@ -154,7 +154,7 @@ impl Clock {
         now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
     }
 
-    fn done(&mut self, (from, file): (u64, std::os::fd::OwnedFd)) {
+    fn done(&mut self, serial: u64, (from, file): (u64, std::os::fd::OwnedFd)) {
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct Fence {
@@ -180,8 +180,16 @@ impl Clock {
         }
         let at = fences.iter().take(info.count as usize).map(|fence| fence.at).max().unwrap_or(0);
         if at > from {
-            crate::GPU_BUSY.fetch_add(at.saturating_sub(from.max(self.free)) / 1000, std::sync::atomic::Ordering::Relaxed);
+            let active_us = at.saturating_sub(from.max(self.free)) / 1000;
+            crate::GPU_BUSY.fetch_add(active_us, std::sync::atomic::Ordering::Relaxed);
             self.free = self.free.max(at);
+            if crate::prof::active() {
+                let dur_us = at.saturating_sub(from) / 1000;
+                crate::prof::event(|s| {
+                    use std::fmt::Write;
+                    let _ = write!(s, "fence serial={serial} from_us={} at_us={} dur_us={dur_us} active_us={active_us}", from / 1000, at / 1000);
+                });
+            }
         }
     }
 }
@@ -275,6 +283,10 @@ struct Recorder {
     recorded: u32,
     /// the pixels stand-ins filled since the last submit.
     stand_in: u32,
+    prof_draws: u32,
+    prof_verts: u64,
+    prof_shadow: u32,
+    prof_pass_desc: String,
 }
 
 const VK_SLAB_BYTES: usize = 2 << 20;
@@ -413,7 +425,7 @@ impl Recorder {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(device.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.device.create_command_pool(&info, None) }.map_err(vk_error("create a command pool"))?;
         let clock = if device.caps.sync_files { device.sync_semaphore().ok().map(|semaphore| Clock { spare: vec![semaphore], free: 0 }) } else { None };
-        let mut recorder = Recorder { pool, clock, timed: VecDeque::new(), command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pass_had_shadow: false, pending_copies: Vec::new(), pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0 };
+        let mut recorder = Recorder { pool, clock, timed: VecDeque::new(), command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pass_had_shadow: false, pending_copies: Vec::new(), pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0, prof_draws: 0, prof_verts: 0, prof_shadow: 0, prof_pass_desc: String::new() };
         recorder.begin(device)?;
         Ok(recorder)
     }
@@ -481,7 +493,17 @@ impl Recorder {
             separate_stencil: c.separate_stencil, bytes: Vec::new(), area: c.area,
         }).collect();
         let fully_covered = rect_covered_by(union_rect, &live_owned);
-        let pass = if whole_tiles && fully_covered { pass_dc } else { pass_ld };
+        let (pass, load_tag) = if whole_tiles && fully_covered { (pass_dc, "DC") } else { (pass_ld, "LD") };
+        if crate::prof::active() {
+            let serial = self.serial;
+            let dst = first.dst;
+            let draws = live.len();
+            let dropped = raw.len() - draws;
+            crate::prof::event(|s| {
+                use std::fmt::Write;
+                let _ = write!(s, "copies serial={serial} dst={dst} ext={}x{} area=({ux0},{uy0},{uw}x{uh}) load={load_tag} draws={draws} dropped={dropped}", extent.0, extent.1);
+            });
+        }
         let render_area = vk::Rect2D { offset: vk::Offset2D { x: ux0, y: uy0 }, extent: vk::Extent2D { width: uw as u32, height: uh as u32 } };
         let begin = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(render_area);
         let command = self.command;
@@ -513,6 +535,16 @@ impl Recorder {
 
     fn end_3d_pass(&mut self, device: &Device) -> Option<(NonZeroU32, NonZeroU32)> {
         if self.pass.take().is_some() {
+            if crate::prof::active() && !self.prof_pass_desc.is_empty() {
+                let desc = std::mem::take(&mut self.prof_pass_desc);
+                let (d, v, sh) = (self.prof_draws, self.prof_verts, self.prof_shadow);
+                crate::prof::event(|s| {
+                    use std::fmt::Write;
+                    let _ = write!(s, "pass {desc} draws={d} verts={v} shadow={sh}");
+                });
+            }
+            (self.prof_draws, self.prof_verts, self.prof_shadow) = (0, 0, 0);
+            self.prof_pass_desc.clear();
             self.pass_depth_ro = false;
             let wasted = self.pass_promoted.take().filter(|_| !self.pass_used_depth);
             self.pass_used_depth = false;
@@ -574,6 +606,13 @@ impl Recorder {
                 return Err(vk_error("submit commands")(error));
             }
             self.flying.push_back((self.serial, fence, self.command));
+            if crate::prof::active() {
+                let (ser, rec, fly, w, sg) = (self.serial, self.recorded, self.flying.len(), wait.is_some() as u8, signal.is_some() as u8);
+                crate::prof::event(|s| {
+                    use std::fmt::Write;
+                    let _ = write!(s, "submit serial={ser} rec={rec} flying={fly} wait={w} sig={sg}");
+                });
+            }
             if let Some(sem) = clock_sem {
                 self.timed.push_back((self.serial, (now, sem)));
             }
@@ -605,7 +644,7 @@ impl Recorder {
                         Ok(file) if file >= 0 => {
                             clock.spare.push(sem);
                             // SAFETY: exported just now, no one else's
-                            clock.done((from, unsafe { std::os::fd::FromRawFd::from_raw_fd(file) }));
+                            clock.done(serial, (from, unsafe { std::os::fd::FromRawFd::from_raw_fd(file) }));
                         }
                         Ok(_) => {
                             // SAFETY: the submission fence has already signalled above
@@ -2592,6 +2631,14 @@ void main() {
             unsafe { self.device.device.cmd_blit_image(command, from_img, vk::ImageLayout::GENERAL, to_img, vk::ImageLayout::GENERAL, &[region], vk::Filter::NEAREST) };
             self.device.barrier(command);
         }
+        if crate::prof::active() {
+            let serial = self.recorder.serial;
+            let path = if painted { "paint" } else { "blit" };
+            crate::prof::event(|s| {
+                use std::fmt::Write;
+                let _ = write!(s, "plane serial={serial} src={} dst={} ext={}x{} path={path}", texture.0, plane.0, extent.0, extent.1);
+            });
+        }
         (self.recorder.pipeline, self.recorder.cache) = (vk::Pipeline::null(), Cache::default());
         self.recorder.recorded += 1;
         Ok(Read { staging: None, extent, serial: self.recorder.serial })
@@ -3470,6 +3517,18 @@ void main() {
             self.recorder.pass_depth_ro = depth_ro;
             self.recorder.pass_promoted = promoted_pair;
             self.recorder.pass_used_depth = false;
+            if crate::prof::active() {
+                self.recorder.prof_draws = 0;
+                self.recorder.prof_verts = 0;
+                self.recorder.prof_shadow = 0;
+                self.recorder.prof_pass_desc = format!(
+                    "serial={} target={} ext={}x{} area=({},{},{}x{}) col={} dep={} load={}/{} dstore={} q={}",
+                    self.recorder.serial, target_id, extent.0, extent.1,
+                    render_area.offset.x, render_area.offset.y, render_area.extent.width, render_area.extent.height,
+                    color.is_some() as u8, depth.is_some() as u8,
+                    load_key[0], load_key[1], depth_store, crate::quarters()
+                );
+            }
         }
         if orig_depth.is_some() || job.depth.is_some() || writes_ds || job.stencil.is_some() {
             if !self.recorder.pass_used_depth {
@@ -3676,6 +3735,17 @@ void main() {
                     }
                     device.device.cmd_draw_indexed(command, count, 1, (index_at / if wide { 4 } else { 2 }) as u32, vertex_offset as i32, 0);
                 }
+            }
+        }
+        if crate::prof::active() {
+            let v = match &job.geometry {
+                Submit::Triangles { count, .. } => *count as u64,
+                Submit::Shaded { count, .. } => *count as u64,
+            };
+            self.recorder.prof_draws += 1;
+            self.recorder.prof_verts += v;
+            if job.shadow.is_some() {
+                self.recorder.prof_shadow += 1;
             }
         }
         if job.shadow.is_some() {

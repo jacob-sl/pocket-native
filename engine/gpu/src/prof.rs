@@ -1,0 +1,161 @@
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static END_US: AtomicU64 = AtomicU64::new(0);
+static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
+
+struct State {
+    out_path: String,
+    start_us: u64,
+    lines: Vec<String>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+#[inline]
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn now_us() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: written to alone
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        (ts.tv_sec as u64) * 1_000_000 + (ts.tv_nsec as u64) / 1_000
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Called once per panel present. Checks for `/tmp/pn_prof_trigger` at most every 250 ms
+/// when idle, or finishes and flushes the capture when the 3 s window ends.
+pub fn tick() {
+    let now = now_us();
+    if ACTIVE.load(Ordering::Relaxed) {
+        if now >= END_US.load(Ordering::Relaxed) {
+            finish(now);
+        }
+        return;
+    }
+    let last = LAST_POLL_US.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 250_000 {
+        return;
+    }
+    LAST_POLL_US.store(now, Ordering::Relaxed);
+    let trigger = std::path::Path::new("/tmp/pn_prof_trigger");
+    if !trigger.exists() {
+        return;
+    }
+    let content = std::fs::read_to_string(trigger).unwrap_or_default();
+    let _ = std::fs::remove_file(trigger);
+    let mut parts = content.split_whitespace();
+    let out_path = parts.next().unwrap_or("/tmp/pn_prof_out.txt").to_owned();
+    let dur_ms: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(3000);
+    let mut lines = Vec::with_capacity(8192);
+    lines.push(format!("0 start t_us={now} dur_ms={dur_ms} quarters={}", crate::quarters()));
+    append_fdinfo(&mut lines, 0);
+    if let Ok(mut guard) = STATE.lock() {
+        *guard = Some(State { out_path, start_us: now, lines });
+        END_US.store(now + dur_ms * 1000, Ordering::Release);
+        ACTIVE.store(true, Ordering::Release);
+    }
+}
+
+fn finish(now: u64) {
+    ACTIVE.store(false, Ordering::Release);
+    let taken = STATE.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut st) = taken {
+        let rel = now.saturating_sub(st.start_us);
+        append_fdinfo(&mut st.lines, rel);
+        st.lines.push(format!("{rel} end t_us={now} quarters={}", crate::quarters()));
+        let mut buf = String::with_capacity(st.lines.len() * 80);
+        for line in &st.lines {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+        let tmp = format!("{}.tmp", st.out_path);
+        if std::fs::write(&tmp, &buf).is_ok() {
+            let _ = std::fs::rename(&tmp, &st.out_path);
+        }
+    }
+}
+
+pub fn event(line: impl FnOnce(&mut String)) {
+    if !active() {
+        return;
+    }
+    let now = now_us();
+    if let Ok(mut guard) = STATE.lock() {
+        if let Some(st) = guard.as_mut() {
+            if st.lines.len() < 40_000 {
+                let mut s = String::with_capacity(128);
+                let _ = write!(s, "{} ", now.saturating_sub(st.start_us));
+                line(&mut s);
+                st.lines.push(s);
+            }
+        }
+    }
+}
+
+pub fn snapshot_fdinfo() {
+    if !active() {
+        return;
+    }
+    let now = now_us();
+    if let Ok(mut guard) = STATE.lock() {
+        if let Some(st) = guard.as_mut() {
+            let rel = now.saturating_sub(st.start_us);
+            append_fdinfo(&mut st.lines, rel);
+        }
+    }
+}
+
+fn append_fdinfo(lines: &mut Vec<String>, rel_us: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc/self/fdinfo") else { return };
+        let mut seen = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+            let mut client: Option<&str> = None;
+            let mut frag_ns = 0u64;
+            let mut frag_cyc = 0u64;
+            let mut vt_ns = 0u64;
+            let mut vt_cyc = 0u64;
+            let mut driver = "";
+            for l in text.lines() {
+                if let Some(v) = l.strip_prefix("drm-client-id:") {
+                    client = Some(v.trim());
+                } else if let Some(v) = l.strip_prefix("drm-driver:") {
+                    driver = v.trim();
+                } else if let Some(v) = l.strip_prefix("drm-engine-fragment:") {
+                    frag_ns = v.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                } else if let Some(v) = l.strip_prefix("drm-cycles-fragment:") {
+                    frag_cyc = v.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                } else if let Some(v) = l.strip_prefix("drm-engine-vertex-tiler:") {
+                    vt_ns = v.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                } else if let Some(v) = l.strip_prefix("drm-cycles-vertex-tiler:") {
+                    vt_cyc = v.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                }
+            }
+            if let Some(cid) = client {
+                if !seen.iter().any(|c| c == cid) {
+                    seen.push(cid.to_owned());
+                    lines.push(format!(
+                        "{rel_us} drm_fdinfo client={cid} driver={driver} frag_ns={frag_ns} frag_cyc={frag_cyc} vt_ns={vt_ns} vt_cyc={vt_cyc}"
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (lines, rel_us);
+    }
+}

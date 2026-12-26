@@ -11,6 +11,7 @@ pub mod pack;
 pub mod preset;
 pub mod journal;
 pub mod lighting;
+pub mod prof;
 mod mid;
 pub mod raster;
 pub mod registers;

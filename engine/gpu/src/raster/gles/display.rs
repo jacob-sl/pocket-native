@@ -1338,6 +1338,13 @@ pub(super) unsafe fn draw_parts(
                     }
                     let fast_allowed = area[2] >= screen[0] && area[3] >= screen[1];
                     let shrinks = smooth && (0..2).all(|i| area[2 + i] < screen[i] && screen[i] <= area[2 + i] * 2);
+                    if crate::prof::active() {
+                        let sh = if shrinks { "SHRINK" } else if fast_allowed && smooth { "FAST_LIN" } else if fast_allowed { "FAST_NEAR" } else { "PRESENT" };
+                        crate::prof::event(|s| {
+                            use std::fmt::Write;
+                            let _ = write!(s, "panel_draw top={} screen=[{},{},{},{}] area=[{},{}] smooth={} shader={sh}", top as u8, screen[0], screen[1], screen[2], screen[3], area[2], area[3], smooth as u8);
+                        });
+                    }
                     if fast_allowed || shrinks {
                         let kept = if shrinks { &mut panel.shrink_program } else { &mut panel.fast_program };
                         let fast = match *kept {
@@ -1426,7 +1433,7 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
         };
         // SAFETY: on the GL thread, the window surface is current and every
         // texture read is the size the uniforms say
-        unsafe {
+        let (t_gl0, t_sw0, t_sec0) = unsafe {
             let empty = match panel.empty {
                 Some(empty) => empty,
                 None => {
@@ -1540,6 +1547,8 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 }
                 None => (parts, Vec::new()),
             };
+            crate::prof::tick();
+            let t_gl0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
             draw_parts(&gl, panel, program, linear, framebuffer, height, fit, layout, parts)?;
             if let Output::Offscreen(_) = panel.output {
                 // - for the panel without its pictures, timings not slowed by reading them
@@ -1591,17 +1600,40 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 gl.bind_texture(glow::TEXTURE_2D, Some(canvas.texture));
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
             }
+            let t_sw0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
             if panel.egl.egl.SwapBuffers(panel.egl.display, panel.egl.surface()) == 0 {
                 return Err("could not swap the panel's buffers".into());
             }
+            let t_sec0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
             if let Some((surface, size)) = second {
                 draw_second(&gl, panel, program, linear, empty, surface, size, second_parts)?;
             }
-        }
-        match &mut panel.output {
+            (t_gl0, t_sw0, t_sec0)
+        };
+        let t_fl0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
+        let res = match &mut panel.output {
             Output::Kms(kms) => kms.flip(frames),
             Output::Fbdev(_) | Output::Window(_) | Output::Wayland(_) | Output::Offscreen(_) => Ok(()),
+        };
+        if crate::prof::active() {
+            let t_end = crate::prof::now_us();
+            crate::prof::event(|s| {
+                use std::fmt::Write;
+                let _ = write!(
+                    s,
+                    "panel_flip gl_us={} swap_us={} second_us={} flip_us={} total_us={} frames={} q={}",
+                    t_sw0.saturating_sub(t_gl0),
+                    t_sec0.saturating_sub(t_sw0),
+                    t_fl0.saturating_sub(t_sec0),
+                    t_end.saturating_sub(t_fl0),
+                    t_end.saturating_sub(t_gl0),
+                    frames,
+                    crate::quarters()
+                );
+            });
+            crate::prof::snapshot_fdinfo();
         }
+        res
     })
 }
 
