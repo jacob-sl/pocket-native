@@ -407,6 +407,8 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read)>
         || TOP_CROP.load(Relaxed) != 0
         || FILTER.lock().unwrap().is_some()
     {
+        let n = parts.len();
+        crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "vop2_skip parts={n}"); });
         return None;
     }
     let (w, h) = layout_size();
@@ -456,6 +458,7 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read)>
             Ok(r) => r,
             Err(e) => {
                 log::warn!("VOP2 scanout reverting to GLES: {e}");
+                crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "vop2_err msg={e}"); });
                 deactivate(k);
                 k.scan.disabled = true;
                 None

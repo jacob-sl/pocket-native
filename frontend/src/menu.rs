@@ -2163,8 +2163,10 @@ impl Status {
     /// the speed, in percent, beside the fps when given.
     pub fn now(settings: &Settings, fps: u32, speed: Option<u32>, note: Option<&str>, building: Option<(usize, (usize, usize))>, saving: bool) -> Option<Status> {
         let read = |path: &str| std::fs::read_to_string(path).ok().and_then(|text| text.trim().parse::<i64>().ok());
+        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let hud = !*PROBE.get_or_init(|| std::env::var("ZAKURO_LM10").as_deref() == Ok("1"));
         let status = Status {
-            fps: settings.show_fps.then(|| {
+            fps: (hud && settings.show_fps).then(|| {
                 let mut line = format!("{fps} fps");
                 if let Some(speed) = speed {
                     line += &format!(" · {speed}%");
@@ -2174,8 +2176,8 @@ impl Status {
                 }
                 line
             }),
-            battery: settings.show_clock.then(battery).flatten(),
-            clock: settings.show_clock.then(clock),
+            battery: (hud && settings.show_clock).then(battery).flatten(),
+            clock: (hud && settings.show_clock).then(clock),
             note: note.map(str::to_owned),
             building: building.filter(|_| settings.show_building),
             saving: saving && settings.show_saving,
