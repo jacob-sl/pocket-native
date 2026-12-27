@@ -8,6 +8,24 @@ static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
 // Probe builds only. Exactly one mode per capture. Split submissions
 // intentionally perturb queueing and must never enter a performance A/B.
 static MODE: AtomicU32 = AtomicU32::new(0);
+static LM12_RUNS: AtomicU64 = AtomicU64::new(0);
+static LM12_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+pub fn lm12() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZAKURO_LM12").as_deref() == Ok("1"))
+}
+pub fn lm12_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZAKURO_LM12_ALWAYS").as_deref() == Ok("1"))
+}
+pub fn lm12_candidate() -> bool {
+    lm12_always() || (lm12() && active() && MODE.load(Ordering::Acquire) == 4)
+}
+pub fn note_lm12_run(draws: u64) {
+    LM12_RUNS.fetch_add(1, Ordering::Relaxed);
+    LM12_DRAWS.fetch_add(draws, Ordering::Relaxed);
+}
 pub fn split() -> bool { active() && MODE.load(Ordering::Relaxed) == 3 }
 
 static DRAW_BUDGET: AtomicU32 = AtomicU32::new(0);
@@ -76,9 +94,12 @@ pub fn tick() {
     let out_path = parts.next().unwrap_or("/tmp/pn_prof_out.txt").to_owned();
     let dur_ms: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(3000);
     let mode = match parts.next() {
+        Some("candidate") | Some("lm12") if lm12() => 4,
         Some("split") => 3,
         _ => 0,
     };
+    LM12_RUNS.store(0, Ordering::Relaxed);
+    LM12_DRAWS.store(0, Ordering::Relaxed);
     MODE.store(mode, Ordering::Release);
     let mut lines = Vec::with_capacity(8192);
     lines.push(format!("0 start t_us={now} dur_ms={dur_ms} mode={mode} quarters={}", crate::quarters()));
@@ -97,6 +118,13 @@ fn finish(now: u64) {
     if let Some(mut st) = taken {
         let rel = now.saturating_sub(st.start_us);
         append_fdinfo(&mut st.lines, rel);
+        if lm12() || lm12_always() {
+            st.lines.push(format!(
+                "{rel} lm12 runs={} draws={}",
+                LM12_RUNS.load(Ordering::Relaxed),
+                LM12_DRAWS.load(Ordering::Relaxed),
+            ));
+        }
         st.lines.push(format!("{rel} end t_us={now} quarters={}", crate::quarters()));
         let mut buf = String::with_capacity(st.lines.len() * 80);
         for line in &st.lines {

@@ -419,6 +419,7 @@ struct Cache {
     scissor: Option<[i32; 4]>,
     constant: Option<[u32; 4]>,
     depth: Option<(bool, i32, bool)>,
+    color_write_enable: Option<bool>,
     stencil: Option<(u32, u32, bool)>,
     stencil_off: bool,
     cull: Option<u32>,
@@ -711,6 +712,7 @@ pub(super) struct VkExec {
     held: Vec<DrawJob>,
     held_targets: Vec<(NonZeroU32, NonZeroU32)>,
     held_sources: Vec<(NonZeroU32, NonZeroU32)>,
+    prepass_run: Vec<DrawJob>,
     /// the pipelines kept for the next start, this run's and earlier ones',
     /// and the file they go in
     kept: rustc_hash::FxHashSet<u64>,
@@ -1486,6 +1488,7 @@ impl VkExec {
             held: Vec::new(),
             held_targets: Vec::new(),
             held_sources: Vec::new(),
+            prepass_run: Vec::new(),
             kept: Default::default(),
             kept_at: pipelines_path(),
             vertices,
@@ -3413,8 +3416,116 @@ void main() {
     /// a draw, held back while a pass into another target is open that it has
     /// nothing to do with, as games draw both eyes in turns. anything that
     /// depends on the order has those held drawn first.
+    fn prepass_active(&self) -> bool {
+        self.device.caps.color_write_enable && crate::prof::lm12_candidate()
+    }
+
+    fn zprepass_eligible(&self, job: &DrawJob) -> bool {
+        if !job.zprepass_safe
+            || job.depth != Some(glow::LEQUAL)
+            || !job.depth_mask
+            || job.stencil.is_some()
+            || job.shadow.is_some()
+            || job.color_mask != 0x7
+        {
+            return false;
+        }
+        let blend_ok = job.blend.is_none_or(|(cfg, _)| {
+            let masked = cfg & 0xFFFF_0707;
+            masked == 0x0101_0000 || masked == 0x0808_0000
+        });
+        if !blend_ok {
+            return false;
+        }
+        let viewport = match &job.geometry {
+            Submit::Triangles { viewport, .. } | Submit::Shaded { viewport, .. } => *viewport,
+        };
+        if viewport[2] <= 0 || viewport[3] <= 0 {
+            return false;
+        }
+        let Some(target) = self.targets.get(job.framebuffer.0) else {
+            return false;
+        };
+        let (color, depth) = (target.color, target.depth);
+        if color.is_none() || depth.is_none() {
+            return false;
+        }
+        if let Some((id, _)) = &job.tables {
+            if !self.table_images.contains_key(id) {
+                return false;
+            }
+        } else if let Some((id, _)) = &self.last_tables {
+            if !self.table_images.contains_key(id) {
+                return false;
+            }
+        }
+        let sampled = job.sources.into_iter().flatten().chain(job.bound.iter().map(|(t, _)| *t)).chain(job.cube.map(|(t, _)| t)).map(|t| t.0);
+        for tex in sampled {
+            if Some(tex) == color || Some(tex) == depth {
+                return false;
+            }
+            if self.slot_alpha_one(tex) {
+                return false;
+            }
+            if self.clears.iter().any(|(cleared, ..)| *cleared == tex) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn flush_prepass(&mut self) -> Result<(), String> {
+        if self.prepass_run.is_empty() {
+            return Ok(());
+        }
+        let mut run = std::mem::take(&mut self.prepass_run);
+        if run.len() < 4 || !self.device.caps.color_write_enable {
+            let mut done = Ok(());
+            for job in run.drain(..) {
+                let res = self.submit(job);
+                done = done.and(res);
+            }
+            self.prepass_run = run;
+            return done;
+        }
+        crate::prof::note_lm12_run(run.len() as u64);
+        let mut done = Ok(());
+        for job in &run {
+            let res = self.submit_mode(job, PrepassMode::DepthOnly);
+            if res.is_err() {
+                done = done.and(res);
+                break;
+            }
+        }
+        if done.is_ok() {
+            for job in &run {
+                let res = self.submit_mode(job, PrepassMode::ColorEqual);
+                done = done.and(res);
+            }
+        }
+        for job in run.drain(..) {
+            recycle_job(job);
+        }
+        self.prepass_run = run;
+        done
+    }
+
     fn draw(&mut self, job: DrawJob) -> Result<(), String> {
         let target = job.framebuffer.0;
+        if self.prepass_active() {
+            if self.held.is_empty()
+                && self.prepass_run.len() < 128
+                && self.prepass_run.first().is_none_or(|first| first.framebuffer.0 == target)
+                && self.recorder.pass.is_none_or(|open| open == target)
+                && self.zprepass_eligible(&job)
+            {
+                self.prepass_run.push(job);
+                return Ok(());
+            }
+            self.flush_prepass()?;
+        } else if !self.prepass_run.is_empty() {
+            self.flush_prepass()?;
+        }
         let attachments = |exec: &VkExec, target| exec.targets.get(target).map_or([None; 2], |target| [target.color, target.depth]);
         let mine = attachments(self, target);
         let mut sampled = [None; 7];
@@ -3454,6 +3565,7 @@ void main() {
 
     /// the draws held back, one target's after another's.
     fn release(&mut self) -> Result<(), String> {
+        self.flush_prepass()?;
         if self.held.is_empty() {
             return Ok(());
         }
@@ -3554,7 +3666,13 @@ void main() {
     }
 
     pub(super) fn submit(&mut self, job: DrawJob) -> Result<(), String> {
-        if crate::prof::split() && self.recorder.recorded > 0 && (
+        let res = self.submit_mode(&job, PrepassMode::Normal);
+        recycle_job(job);
+        res
+    }
+
+    fn submit_mode(&mut self, job: &DrawJob, mode: PrepassMode) -> Result<(), String> {
+        if mode == PrepassMode::Normal && crate::prof::split() && self.recorder.recorded > 0 && (
             !self.recorder.pending_copies.is_empty() ||
             (self.recorder.pass.is_some() && self.recorder.pass_had_shadow != job.shadow.is_some())
         ) {
@@ -3811,13 +3929,18 @@ void main() {
         };
         // a ring grown partway has this draw's arrays in two buffers: again, all in the new one
         if self.inputs.buffer.buffer != inputs_buffer {
-            return self.submit(job);
+            return self.submit_mode(job, mode);
         }
         let mut target_id = job.framebuffer.0;
         let orig_target = self.targets.get(target_id).ok_or("no such framebuffer")?;
         let (orig_color, orig_depth, orig_extent) = (orig_target.color, orig_target.depth, orig_target.extent);
         let sampled = || job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0));
-        let writes_ds = job.depth_mask || job.stencil.is_some_and(|(_, _, writable)| writable);
+        let eff_depth_mask = match mode {
+            PrepassMode::Normal => job.depth_mask,
+            PrepassMode::DepthOnly => true,
+            PrepassMode::ColorEqual => false,
+        };
+        let writes_ds = eff_depth_mask || job.stencil.is_some_and(|(_, _, writable)| writable);
         let [sx, sy, sw, sh] = job.scissor;
         let (sx0, sy0) = (sx.clamp(0, orig_extent.0 as i32), sy.clamp(0, orig_extent.1 as i32));
         let job_sc = vk::Rect2D {
@@ -3951,7 +4074,7 @@ void main() {
             }
             // only the tiles drawn to are loaded, for a screen inside a bigger
             // picture. not again where a draw went past them.
-            let render_area = if cleared == [false, false] && !area_miss && job_sc.extent.width > 0 && job_sc.extent.height > 0 {
+            let render_area = if mode != PrepassMode::DepthOnly && cleared == [false, false] && !area_miss && job_sc.extent.width > 0 && job_sc.extent.height > 0 {
                 let ax0 = (job_sc.offset.x as u32) & !15;
                 let ay0 = (job_sc.offset.y as u32) & !15;
                 let ax1 = ((job_sc.offset.x as u32 + job_sc.extent.width + 15) & !15).min(extent.0);
@@ -4154,13 +4277,27 @@ void main() {
                 device.device.cmd_set_blend_constants(command, &constant);
                 cache.constant = Some(constant_key);
             }
-            let depth_op = job.depth.and_then(|func| COMPARES.iter().position(|&f| f == func)).map_or(vk::CompareOp::ALWAYS, |i| COMPARE_OPS[i]);
-            let depth_key = (job.depth.is_some(), depth_op.as_raw(), job.depth_mask);
+            let depth_op = match mode {
+                PrepassMode::Normal => job.depth.and_then(|func| COMPARES.iter().position(|&f| f == func)).map_or(vk::CompareOp::ALWAYS, |i| COMPARE_OPS[i]),
+                PrepassMode::DepthOnly => vk::CompareOp::LESS_OR_EQUAL,
+                PrepassMode::ColorEqual => vk::CompareOp::EQUAL,
+            };
+            let depth_key = (job.depth.is_some(), depth_op.as_raw(), eff_depth_mask);
             if cache.depth != Some(depth_key) {
                 dynamic.cmd_set_depth_test_enable(command, depth_key.0);
                 dynamic.cmd_set_depth_compare_op(command, depth_op);
                 dynamic.cmd_set_depth_write_enable(command, depth_key.2);
                 cache.depth = Some(depth_key);
+            }
+            if let Some(cwe) = &device.color_write_enable {
+                if color.is_some() {
+                    let want_cwe = mode != PrepassMode::DepthOnly;
+                    if cache.color_write_enable != Some(want_cwe) {
+                        let en = vk::Bool32::from(want_cwe);
+                        (cwe.fp().cmd_set_color_write_enable_ext)(command, 1, &en);
+                        cache.color_write_enable = Some(want_cwe);
+                    }
+                }
             }
             match job.stencil {
                 Some(stencil @ (test, op, writable)) if cache.stencil != Some(stencil) => {
@@ -4240,37 +4377,24 @@ void main() {
                 }
             }
         }
-        if crate::prof::active() {
-            let v = match &job.geometry {
-                Submit::Triangles { count, .. } => *count as u64,
-                Submit::Shaded { count, .. } => *count as u64,
-            };
-            self.recorder.prof_draws += 1;
-            self.recorder.prof_verts += v;
-            if job.shadow.is_some() {
-                self.recorder.prof_shadow += 1;
-            }
-        }
-        if job.shadow.is_some() {
-            self.recorder.pass_had_shadow = true;
-        }
-        self.recorder.stand_in += job.stand_in;
-        if self.recorder.stand_in > super::STAND_IN_PIXELS {
-            self.submit_rec()?;
-        }
-        SHARED.give(job.uniforms);
-        match job.geometry {
-            Submit::Triangles { vertices, .. } => BYTES.give(vertices),
-            Submit::Shaded { uniforms, attributes, indices, .. } => {
-                SHARED.give(uniforms);
-                match attributes {
-                    Attributes::Fetched { bytes, .. } | Attributes::Packed { bytes, .. } => BYTES.give(bytes),
-                    Attributes::Resident { arrays, slots, .. } => {
-                        ARRAYS.give(arrays);
-                        SLOTS.give(slots);
-                    }
+        if mode != PrepassMode::DepthOnly {
+            if crate::prof::active() {
+                let v = match &job.geometry {
+                    Submit::Triangles { count, .. } => *count as u64,
+                    Submit::Shaded { count, .. } => *count as u64,
+                };
+                self.recorder.prof_draws += 1;
+                self.recorder.prof_verts += v;
+                if job.shadow.is_some() {
+                    self.recorder.prof_shadow += 1;
                 }
-                BYTES.give(indices);
+            }
+            if job.shadow.is_some() {
+                self.recorder.pass_had_shadow = true;
+            }
+            self.recorder.stand_in += job.stand_in;
+            if self.recorder.stand_in > super::STAND_IN_PIXELS {
+                self.submit_rec()?;
             }
         }
         Ok(())
@@ -4389,6 +4513,31 @@ impl Drop for VkExec {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepassMode {
+    Normal,
+    DepthOnly,
+    ColorEqual,
+}
+
+fn recycle_job(job: DrawJob) {
+    SHARED.give(job.uniforms);
+    match job.geometry {
+        Submit::Triangles { vertices, .. } => BYTES.give(vertices),
+        Submit::Shaded { uniforms, attributes, indices, .. } => {
+            SHARED.give(uniforms);
+            match attributes {
+                Attributes::Fetched { bytes, .. } | Attributes::Packed { bytes, .. } => BYTES.give(bytes),
+                Attributes::Resident { arrays, slots, .. } => {
+                    ARRAYS.give(arrays);
+                    SLOTS.give(slots);
+                }
+            }
+            BYTES.give(indices);
+        }
+    }
+}
+
 /// ADD with ONE and ZERO is a plain copy, drawn with the unblended pipeline.
 fn pipeline_blend(blend: Option<u32>) -> Option<u32> {
     blend.filter(|&config| (config & 0xFFFF_0707) != 0x0101_0000)
@@ -4426,6 +4575,108 @@ mod tests {
             }
             assert!(exec.read_depth_rect(strip, (31, 0, 2, 8)).is_err());
         }
+    }
+
+    #[test]
+    fn zprepass_0808_cmask7_preserves_dst_alpha_and_matches_base() {
+        let mut modulate = [0u32; FRAGMENT_CONSTANTS];
+        modulate[0] = 0x0000_0000;
+        modulate[1..6].fill(0x000F_000F);
+        modulate[12] = 0x0000_0000;
+        let frag = sources::fragment_source(&modulate, false, &[]);
+        let uniforms: Arc<[u32]> = vec![0u32; UNIFORM_WORDS].into();
+        let uniforms_hash = words_hash(&uniforms);
+        let unused = glow::NativeVertexArray(NonZeroU32::new(1).unwrap());
+        let (w, h) = (32u32, 32u32);
+
+        let quad = |x0: f32, x1: f32, z: f32, col: [f32; 4]| -> Vec<u8> {
+            let make = |x: f32, y: f32| {
+                let mut v = [0f32; 24];
+                v[..4].copy_from_slice(&[x, y, 0.0, 1.0]);
+                v[4..8].copy_from_slice(&col);
+                v[12..16].copy_from_slice(&[0.0, 0.0, z, 0.0]);
+                v
+            };
+            let vertices = [make(x0, -1.0), make(x1, -1.0), make(x1, 1.0), make(x0, -1.0), make(x1, 1.0), make(x0, 1.0)];
+            vertices.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        let render = |use_prepass: bool| -> Vec<u8> {
+            let mut e = VkExec::new().unwrap();
+            assert!(e.device.caps.color_write_enable, "Lavapipe must support VK_EXT_color_write_enable");
+            let c = e.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+            let d = e.texture(e.device.depth_format(), (w, h)).unwrap();
+            let b = e.texture(vk::Format::R8G8B8A8_UNORM, (1, 1)).unwrap();
+            e.upload(b, &[255, 255, 255, 255]).unwrap();
+            let f = e.target(c, Some(d)).unwrap();
+            let p = e.program(sources::VERTEX_SOURCE, &frag).unwrap();
+            // Clear color to A=255 (PICA8 RGBA8 byte order [A, B, G, R]), depth to far
+            e.clear(c, Kind::Color(ColorFormat::Rgba8), &[255, 0, 0, 0]);
+            e.clear(d, Kind::Depth(4), &[0xFF, 0xFF, 0xFF, 0]);
+
+            let mk = |verts: Vec<u8>, cmask: u32, blend: Option<(u32, u32)>, safe: bool| DrawJob {
+                occlusion: None,
+                framebuffer: f,
+                program: p,
+                fingerprint: 0,
+                depth_range: (0.0, 1.0),
+                scissor: [0, 0, w as i32, h as i32],
+                color_mask: cmask,
+                blend,
+                depth: Some(glow::LEQUAL),
+                depth_mask: true,
+                stencil: None,
+                bound: [(b, None); 6],
+                cube: None,
+                uniforms: uniforms.clone(),
+                uniforms_hash,
+                vertex_array: unused,
+                shaded_array: unused,
+                geometry: Submit::Triangles { viewport: [0, 0, w as i32, h as i32], vertices: verts, count: 6 },
+                targets: [Some(c), Some(d)],
+                sources: [None; 3],
+                tables: None,
+                shadow: None,
+                overwrite_scissor: false,
+                stand_in: 0,
+                zprepass_safe: safe,
+            };
+
+            // Draw 0 (like LM2 0..7): opaque cmask=0xF writing A=127 on left half at z=0.9
+            e.submit(mk(quad(-1.0, 0.0, 0.9, [0.2, 0.4, 0.6, 127.0 / 255.0]), 0xF, Some((0x0101_0000, 0)), true)).unwrap();
+
+            // 5 back-to-front overlapping draws (0x08080000 + 0x01010000), all cmask=0x7, A_src=0.0
+            let run = vec![
+                mk(quad(-1.0, 1.0, 0.80, [1.0, 0.0, 0.0, 0.0]), 0x7, Some((0x0808_0000, 0)), true),
+                mk(quad(-1.0, 1.0, 0.60, [0.0, 1.0, 0.0, 0.0]), 0x7, Some((0x0808_0000, 0)), true),
+                mk(quad(-0.5, 0.5, 0.50, [0.0, 0.0, 1.0, 0.0]), 0x7, Some((0x0101_0000, 0)), true),
+                mk(quad(-1.0, 1.0, 0.40, [0.8, 0.6, 0.2, 0.0]), 0x7, Some((0x0808_0000, 0)), true),
+                // Tie at exact same depth z=0.40 on right half: LEQUAL/EQUAL must let later draw win
+                mk(quad(0.0, 1.0, 0.40, [0.2, 0.9, 0.7, 0.0]), 0x7, Some((0x0808_0000, 0)), true),
+            ];
+            if use_prepass {
+                for job in run {
+                    assert!(e.zprepass_eligible(&job));
+                    e.prepass_run.push(job);
+                }
+                e.flush_prepass().unwrap();
+            } else {
+                for job in run {
+                    e.submit(job).unwrap();
+                }
+            }
+            e.read(c, 4).unwrap()
+        };
+
+        let base = render(false);
+        let cand = render(true);
+        assert_eq!(base, cand, "zprepass 0x08080000 + cmask=0x7 must be bit-identical to base");
+        // Sanity check: left half has A=127 (multiplied RGB ~0.5x) and right half has A=255
+        let left_px = &cand[(16 * w as usize + 4) * 4..][..4];
+        let right_px = &cand[(16 * w as usize + 24) * 4..][..4];
+        assert_eq!(left_px[3], 127, "left half DST_ALPHA must stay 127");
+        assert_eq!(right_px[3], 255, "right half DST_ALPHA must stay 255");
+        assert!(left_px[0] > 80 && left_px[0] < 120, "left half R must be scaled by DST_ALPHA=127/255: {:?}", left_px);
     }
 
     #[test]
@@ -4745,6 +4996,7 @@ mod tests {
             shadow: None,
             overwrite_scissor: false,
             stand_in: 0,
+            zprepass_safe: false,
         };
         let full = [0, 0, SIZE, SIZE];
         let none = (h.blank, None);
@@ -5194,6 +5446,7 @@ mod tests_support {
             shadow: None,
             overwrite_scissor: false,
             stand_in: 0,
+            zprepass_safe: false,
         }
     }
 }
