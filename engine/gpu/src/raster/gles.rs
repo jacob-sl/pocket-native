@@ -2362,7 +2362,7 @@ unsafe fn plane_later(gl: &glow::Context, texture: glow::Texture) -> Option<(vk:
 #[cfg(feature = "vulkan")]
 struct Late {
     #[cfg(target_os = "linux")]
-    direct: Option<(Arc<display::scan::Slot>, vk::Read)>,
+    direct: Option<(Arc<display::scan::Slot>, vk::Read, Option<Arc<crate::Overlay>>)>,
     picture: (u64, bool),
     parts: Vec<Part>,
     reads: Vec<(usize, vk::Read, Option<usize>)>,
@@ -2382,7 +2382,7 @@ thread_local! {
 fn late_done() -> Option<bool> {
     LATE.with_borrow(|late| late.front().map(|late| {
         #[cfg(target_os = "linux")]
-        if let Some((_, read)) = &late.direct { return vk::read_done(read); }
+        if let Some((_, read, _)) = &late.direct { return vk::read_done(read); }
         late.reads.iter().all(|(_, read, _)| vk::read_done(read))
     }))
 }
@@ -2414,9 +2414,9 @@ fn show_late(gl: GlRef) {
             let _ = write!(s, "ready frame={} unique={}", late.picture.0, late.picture.1 as u8);
         });
         #[cfg(target_os = "linux")]
-        if let Some((slot, read)) = late.direct {
+        if let Some((slot, read, overlay)) = late.direct {
             let frames = if late.presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 { 1 } else { late.frames };
-            match vk::confirmed(&read).and_then(|_| display::scan::flip(slot, frames)) {
+            match vk::confirmed(&read).and_then(|_| display::scan::flip(gl, slot, overlay, frames)) {
                 Ok(()) => { SHOWN.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
                 Err(e) => log::error!("VOP2 direct flip failed: {e}"),
             }
@@ -5205,6 +5205,13 @@ impl Gles {
         let _timed = timed(4);
         self.current()?;
         let (width, gl_y) = (tiles * 8, self.surfaces[index].height - (row + 8));
+        if crate::prof::active() {
+            let addr = self.surfaces[index].addr;
+            crate::prof::event(|s| {
+                use std::fmt::Write;
+                let _ = write!(s, "readback_src=depth_tile addr=0x{addr:08x} out=0x{output:08x} tiles={tiles} col={col} row={row}");
+            });
+        }
         // SAFETY: on the GL thread
         let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(gl_y, 8)])? }.0) } else { None };
         let data = match () {
@@ -7536,7 +7543,7 @@ impl Gles {
         self.worker.post_now(move || {
             #[cfg(all(feature = "vulkan", target_os = "linux"))]
             if vulkan() && crate::prof::vop2_scanout() {
-                if let Some((slot, read)) = display::scan::prepare(&parts) {
+                if let Some((slot, read, overlay)) = display::scan::prepare(&parts) {
                     if let Err(e) = vk(|v| v.send()) {
                         log::error!("VOP2 scanout submit failed: {e}");
                         presenting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -7544,7 +7551,7 @@ impl Gles {
                         return;
                     }
                     LATE.with_borrow_mut(|late| late.push_back(Late {
-                        direct: Some((slot, read)),
+                        direct: Some((slot, read, overlay)),
                         picture,
                         parts,
                         reads: Vec::new(),
@@ -7733,6 +7740,12 @@ impl Gles {
                 let surface = &mut self.surfaces[index];
                 (surface.dirty, surface.checked, surface.picture) = (None, false, None);
                 continue;
+            }
+            if crate::prof::active() {
+                crate::prof::event(|s| {
+                    use std::fmt::Write;
+                    let _ = write!(s, "readback_src=write_back addr=0x{addr:08x} ext={width}x{height} kind={kind:?}");
+                });
             }
             let mut data = vec![0u8; (width * height * 4) as usize];
             // drawn bigger, it comes down to the console's size first

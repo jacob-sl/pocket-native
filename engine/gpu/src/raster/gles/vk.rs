@@ -3538,6 +3538,15 @@ void main() {{
                 self.recorder.doomed.push_back((self.recorder.serial, Doomed::Buffer(old)));
             }
         }
+        let (ext_w, ext_h) = image.extent;
+        let is_depth = aspects.iter().any(|(a, _)| a.contains(vk::ImageAspectFlags::DEPTH)) as u8;
+        let serial = self.recorder.serial;
+        if crate::prof::active() {
+            crate::prof::event(|s| {
+                use std::fmt::Write;
+                let _ = write!(s, "readback serial={serial} tex={} ext={ext_w}x{ext_h} rect=({x},{y},{width}x{height}) depth={is_depth}", texture.0);
+            });
+        }
         let staging = self.readback.as_ref().expect("made above");
         let sizes = self.device.record_read_rect(self.recorder.command, image, rect, aspects, staging);
         self.finish()?;

@@ -60,9 +60,112 @@ pub(super) struct Pool {
     overlays: Option<[PlaneProps; 2]>,
     top_primary: Option<(u32, u32)>, // (plane_id, fb_id_prop)
     black_fb: u32,
+    bar_hash: Option<u64>,
+    bar_fb: u32,
+    bar_bo: Option<*mut c_void>,
+    retiring_bar_bo: Option<*mut c_void>,
     bgr_swizzle: bool,
     pub(super) overlay_active: bool,
     pub(super) disabled: bool,
+}
+
+fn release_retiring_bar(k: &mut Kms) {
+    if let Some(bo) = k.scan.retiring_bar_bo.take() {
+        let _: Result<(), String> = (|| unsafe {
+            call!(k.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), k.surface, bo);
+            Ok(())
+        })();
+    }
+}
+
+fn is_letterbox_overlay(ov: &crate::Overlay, fit: Fit) -> bool {
+    if !ov.whole || ov.bottom {
+        return false;
+    }
+    for mesh in &ov.meshes {
+        for v in &mesh.vertices {
+            let py = fit.top + v.position[1] * fit.scale;
+            let in_top_strip = py >= -1.0 && py <= 77.5;
+            let in_bot_strip = py >= 690.5 && py <= 768.5;
+            if !in_top_strip && !in_bot_strip {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn overlay_hash(ov: &crate::Overlay) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&(ov.meshes.len() as u64).to_le_bytes());
+    for mesh in &ov.meshes {
+        mix(&mesh.texture.to_le_bytes());
+        for c in mesh.clip {
+            mix(&c.to_le_bytes());
+        }
+        mix(&(mesh.vertices.len() as u64).to_le_bytes());
+        let vbytes = unsafe {
+            std::slice::from_raw_parts(
+                mesh.vertices.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(mesh.vertices.as_slice()),
+            )
+        };
+        mix(vbytes);
+        let ibytes = unsafe {
+            std::slice::from_raw_parts(
+                mesh.indices.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(mesh.indices.as_slice()),
+            )
+        };
+        mix(ibytes);
+    }
+    h
+}
+
+unsafe fn lock_bar_fb(k: &Kms) -> Result<(*mut c_void, u32), String> {
+    let bo = call!(k.gbm, "gbm_surface_lock_front_buffer", fn(*mut c_void) -> *mut c_void, k.surface);
+    if bo.is_null() {
+        return Err("no front buffer for VOP2 status bar".into());
+    }
+    let mut fb = call!(k.gbm, "gbm_bo_get_user_data", fn(*mut c_void) -> *mut c_void, bo).addr() as u32;
+    if fb == 0 {
+        extern "C" fn gone(_bo: *mut c_void, _data: *mut c_void) {}
+        let handle = call!(k.gbm, "gbm_bo_get_handle", fn(*mut c_void) -> u64, bo) as u32;
+        let stride = call!(k.gbm, "gbm_bo_get_stride", fn(*mut c_void) -> u32, bo);
+        let (width, height) = k.size();
+        let added = call!(
+            k.drm,
+            "drmModeAddFB",
+            fn(i32, u32, u32, u8, u8, u32, u32, *mut u32) -> i32,
+            k.fd,
+            width as u32,
+            height as u32,
+            24,
+            32,
+            stride,
+            handle,
+            &mut fb
+        );
+        if added != 0 {
+            call!(k.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), k.surface, bo);
+            return Err("could not make VOP2 status bar framebuffer".into());
+        }
+        call!(
+            k.gbm,
+            "gbm_bo_set_user_data",
+            fn(*mut c_void, *mut c_void, extern "C" fn(*mut c_void, *mut c_void)) -> (),
+            bo,
+            std::ptr::without_provenance_mut(fb as usize),
+            gone
+        );
+    }
+    Ok((bo, fb))
 }
 
 // SAFETY: DRM calls run on the display thread with the open Kms fd.
@@ -296,6 +399,20 @@ unsafe fn commit_panel(
 
 /// Disable Esmart0/1 overlays synchronously so GLES primary planes are visible cleanly.
 pub(super) fn deactivate(k: &mut Kms) {
+    release_retiring_bar(k);
+    k.scan.bar_hash = None;
+    k.scan.bar_fb = 0;
+    if let Some(bo) = k.scan.bar_bo.take() {
+        if matches!(k.shown, Some(Front::Gbm(_))) {
+            let _: Result<(), String> = (|| unsafe {
+                call!(k.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), k.surface, bo);
+                Ok(())
+            })();
+        } else {
+            // Keep bar_bo pinned in k.shown until the next GLES flip retires it.
+            k.shown = Some(Front::Gbm(bo));
+        }
+    }
     if !k.scan.overlay_active {
         return;
     }
@@ -401,8 +518,8 @@ fn acquire(k: &mut Kms, top_ext: (u32, u32), bot_ext: (u32, u32)) -> Result<Opti
     }
 }
 
-pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read)> {
-    if parts.len() != 2
+pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, Option<Arc<crate::Overlay>>)> {
+    if !(parts.len() == 2 || parts.len() == 3)
         || *LOOK.lock().unwrap() != Look::default()
         || TOP_CROP.load(Relaxed) != 0
         || FILTER.lock().unwrap().is_some()
@@ -414,26 +531,35 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read)>
     let (w, h) = layout_size();
     let fit = Fit::new((w as i32, h as i32), (1024, 1536));
     let mut screens: [Option<(glow::Texture, (u32, u32))>; 2] = [None, None];
+    let mut overlay: Option<Arc<crate::Overlay>> = None;
     for part in parts {
-        let Part::Surface {
-            texture,
-            screen,
-            area,
-            smooth: true,
-            top,
-            picture: None,
-            mid: None,
-        } = part
-        else {
-            return None;
-        };
-        let n = !*top as usize;
-        if fit.area(*area) != [[0, 77, 1024, 614], [0, 768, 1024, 768]][n]
-            || screen[0] <= 0 || screen[1] <= 0
-        {
-            return None;
+        match part {
+            Part::Surface {
+                texture,
+                screen,
+                area,
+                smooth: true,
+                top,
+                picture: None,
+                mid: None,
+            } => {
+                let n = !*top as usize;
+                if fit.area(*area) != [[0, 77, 1024, 614], [0, 768, 1024, 768]][n]
+                    || screen[0] <= 0 || screen[1] <= 0
+                {
+                    return None;
+                }
+                screens[n] = Some((*texture, (screen[0] as u32, screen[1] as u32)));
+            }
+            Part::Overlay(ov) if overlay.is_none() && is_letterbox_overlay(ov, fit) => {
+                overlay = Some(ov.clone());
+            }
+            _ => {
+                let n = parts.len();
+                crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "vop2_skip parts={n} reason=part"); });
+                return None;
+            }
         }
-        screens[n] = Some((*texture, (screen[0] as u32, screen[1] as u32)));
     }
     let [Some((t, top_ext)), Some((b, bot_ext))] = screens else {
         return None;
@@ -452,7 +578,7 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read)>
                 flush_clears(Some(tex));
             }
             vk(|v| v.scanout_vop2([t, b], [slot.top_tex, slot.bot_tex], [slot.top_ext, slot.bot_ext], bgr))
-                .map(|read| read.map(|r| (slot, r)))
+                .map(|read| read.map(|r| (slot, r, overlay)))
         });
         match result {
             Ok(r) => r,
@@ -467,25 +593,83 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read)>
     })
 }
 
-pub(in super::super) fn flip(slot: Arc<Slot>, frames: u32) -> Result<(), String> {
+pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<crate::Overlay>>, frames: u32) -> Result<(), String> {
     crate::prof::tick();
     let start = crate::prof::now_us();
     PANEL.with_borrow_mut(|panel| {
-        let Output::Kms(k) = &mut panel.as_mut().ok_or("no panel")?.output else {
+        let panel = panel.as_mut().ok_or("no panel")?;
+        let (paced, need_bar_draw, bar_hash) = {
+            let Output::Kms(k) = &mut panel.output else {
+                return Err("no KMS".into());
+            };
+            let paced = k.pace(frames)?;
+            release_retiring_bar(k);
+            if k.scan.disabled {
+                return Err("direct scanout disabled".into());
+            }
+            match overlay.as_deref() {
+                Some(ov) => {
+                    let h = overlay_hash(ov);
+                    let dirty = !k.scan.overlay_active
+                        || k.scan.bar_hash != Some(h)
+                        || !ov.textures.is_empty()
+                        || !ov.free.is_empty();
+                    (paced, dirty, Some(h))
+                }
+                None => (paced, false, None),
+            }
+        };
+        if need_bar_draw {
+            if let Some(ov) = overlay.as_deref() {
+                let layout = layout_size();
+                let layout = (layout.0 as i32, layout.1 as i32);
+                let fit = Fit::new(layout, (1024, 1536));
+                disturb();
+                unsafe {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    gl.viewport(0, 0, 1024, 1536);
+                    gl.disable(glow::SCISSOR_TEST);
+                    gl.disable(glow::BLEND);
+                    gl.disable(glow::DEPTH_TEST);
+                    gl.disable(glow::STENCIL_TEST);
+                    gl.disable(glow::CULL_FACE);
+                    gl.color_mask(true, true, true, true);
+                    gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                    draw_overlay(&gl, panel, ov, 1536, fit, layout)?;
+                    if panel.egl.egl.SwapBuffers(panel.egl.display, panel.egl.surface()) == 0 {
+                        return Err("could not swap VOP2 status bar buffer".into());
+                    }
+                }
+            }
+        }
+        let Output::Kms(k) = &mut panel.output else {
             return Err("no KMS".into());
         };
-        let paced = k.pace(frames)?;
-        if k.scan.disabled {
-            return Err("direct scanout disabled".into());
-        }
         let overlays = k.scan.overlays.ok_or("no VOP2 overlays")?;
         let bottom = k.second.ok_or("no bottom CRTC")?.0;
-        let first = !k.scan.overlay_active;
-        let pblack = first.then(|| k.scan.top_primary.map(|(pid, fbp)| (pid, fbp, k.scan.black_fb))).flatten();
+        let primary_update = if need_bar_draw {
+            let (bo, fb) = unsafe { lock_bar_fb(k)? };
+            if let Some(old) = k.scan.bar_bo.replace(bo) {
+                k.scan.retiring_bar_bo = Some(old);
+            }
+            k.scan.bar_fb = fb;
+            k.scan.bar_hash = bar_hash;
+            k.scan.top_primary.map(|(pid, fbp)| (pid, fbp, fb))
+        } else if overlay.is_none() && (!k.scan.overlay_active || k.scan.bar_bo.is_some()) {
+            if let Some(old) = k.scan.bar_bo.take() {
+                k.scan.retiring_bar_bo = Some(old);
+            }
+            k.scan.bar_fb = 0;
+            k.scan.bar_hash = None;
+            k.scan.top_primary.map(|(pid, fbp)| (pid, fbp, k.scan.black_fb))
+        } else {
+            None
+        };
         FLIPS_SEEN.store(0, Relaxed);
         let flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
         // Independent per-CRTC non-blocking atomic commits (avoids dual-DSI lockstep 4-refresh tail)
-        let rc_top = unsafe { commit_panel(k, overlays[0], k.crtc, slot.top_fb, slot.top_ext, [0, 77, 1024, 614], pblack, flags, 1)? };
+        let rc_top = unsafe { commit_panel(k, overlays[0], k.crtc, slot.top_fb, slot.top_ext, [0, 77, 1024, 614], primary_update, flags, 1)? };
         if rc_top != 0 {
             deactivate(k);
             k.scan.disabled = true;
