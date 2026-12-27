@@ -3025,6 +3025,35 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
 }
 
 /// whether two draws differ in nothing but what they draw.
+/// Proves every surviving fragment passes `light == 0` to `shadow_write` by scanning
+/// backwards from stage 5 through plain `REPLACE(Previous)` stages to a `REPLACE(Constant)`
+/// stage whose green byte is 0 (matching Exp 11A's verified 38/38 LM2 admission).
+fn opaque_shadow_green_zero(constants: &[u32; FRAGMENT_CONSTANTS], colors: &[u32; 6]) -> bool {
+    if constants[29] != 0 || (constants[27] & SHADOW_WRITE) == 0 || (constants[27] & 1) != 0 {
+        return false;
+    }
+    if constants[24] & 7 == 5 {
+        return false;
+    }
+    for stage in (0..6).rev() {
+        let (source, operand, combiner, scale) = (
+            constants[stage],
+            constants[6 + stage],
+            constants[12 + stage],
+            constants[18 + stage],
+        );
+        if operand & 0x0077_7FFF != 0 || combiner & 0x000F_000F != 0 || scale & 0x0003_0003 != 0 {
+            return false;
+        }
+        match source & 0x000F_000F {
+            0x000F_000F => continue,
+            0x000E_000E => return (colors[stage] >> 8) & 0xFF == 0,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn alike(a: &DrawJob, b: &DrawJob) -> bool {
     a.occlusion.is_none()
         && b.occlusion.is_none()
@@ -6109,7 +6138,7 @@ impl Gles {
     /// run to prepare at startup.
     fn note_program(&mut self, key: &ProgramKey) -> Option<u64> {
         let inputs = self.inputs.remove(key)?;
-        if key.0[29] != 0 {
+        if key.0[29] != 0 || (key.0[27] & sources::SHADOW_D32_MARKER) != 0 {
             return None;
         }
         let new = !self.preloading && self.noted.insert(key.clone());
@@ -8431,18 +8460,15 @@ impl Gles {
             self.last_lm14_shadow_d32 = lm14_on;
             self.fragment = None;
         }
-        let shadow_d32 = lm14_on
-            && shadow_write
-            && !self.generic
-            && (r[REG_ALPHA_TEST] & 1) == 0
-            && crate::tev::TexEnv::read(r).constant_color().is_some_and(|c| c[1] == 0);
+        let lm14_probe = lm14_on && shadow_write && !self.generic;
         if tables_changed {
             self.table_metrics = Some((draw.tables.generation(), draw.tables.opt_metrics()));
             self.fragment = None;
         }
         let key = (draw.fragment_state, enabled | split << 4, sources.map(|source| source.is_some()), shaded, writes_depth, vertex);
-        let same = self.fragment.as_ref().is_some_and(|(last, ..)| *last == key);
+        let same = !lm14_probe && self.fragment.as_ref().is_some_and(|(last, ..)| *last == key);
         let (mut generic, mut stood_in) = (false, None);
+        let mut shadow_d32 = false;
         let (words, program, hash) = if same && !check {
             let (_, last, program, hash) = self.fragment.as_ref().expect("the last draw's");
             (last.clone(), *program, *hash)
@@ -8477,8 +8503,12 @@ impl Gles {
 
             let sources = sources.map(|source| source.is_some());
             let (mut constants, mut lighting) = fragment_constants(r, enabled, split, sources, depth_flags, writes_depth, draw.lighting.map(|_| &words[LIGHTING_BASE..]));
-            if shadow_d32 {
-                constants[27] |= sources::SHADOW_D32_MARKER;
+            if lm14_probe {
+                let colors = std::array::from_fn(|i| r[STAGE_REGISTERS[i] + 3]);
+                if opaque_shadow_green_zero(&constants, &colors) {
+                    constants[27] |= sources::SHADOW_D32_MARKER;
+                    shadow_d32 = true;
+                }
             }
             let sec_mask = if draw.lighting.is_some() { sources::combiner_secondary_mask(&constants) & 7 } else { 7 };
             let opt_layout = match draw.lighting {
@@ -8621,7 +8651,7 @@ impl Gles {
             let hash = words_hash(&words);
             let shared = SHARED.copy(&words);
             WORDS.give(words);
-            if exact {
+            if exact && !lm14_probe {
                 if let Some((_, old, ..)) = self.fragment.replace((key, shared.clone(), program, hash)) {
                     SHARED.give(old);
                 }
