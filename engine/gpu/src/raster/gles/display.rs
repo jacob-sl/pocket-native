@@ -101,6 +101,8 @@ pub(super) struct DrmEventContext {
     pub(super) version: i32,
     pub(super) vblank_handler: Option<FlipHandler>,
     pub(super) page_flip_handler: Option<FlipHandler>,
+    #[cfg(all(feature = "vulkan", target_os = "linux"))]
+    pub(super) page_flip_handler2: Option<extern "C" fn(i32, u32, u32, u32, u32, *mut c_void)>,
 }
 
 /// the panel's refresh count and the time of it, in microseconds of the
@@ -442,6 +444,12 @@ fn light_panels() {
     }
 }
 
+pub(super) enum Front {
+    Gbm(*mut c_void),
+    #[cfg(all(feature = "vulkan", target_os = "linux"))]
+    Direct { _slot: Arc<scan::Slot> },
+}
+
 /// the panel, driven through KMS from a GBM surface the context draws into.
 pub(super) struct Kms {
     pub(super) drm: &'static libloading::Library,
@@ -456,8 +464,10 @@ pub(super) struct Kms {
     /// panel, the same size as the top one, which shows the bottom half of a
     /// surface twice the panel's height, the top panel its top half.
     pub(super) second: Option<(u32, u32, DrmModeInfo)>,
-    pub(super) shown: Option<*mut c_void>,
-    pub(super) pending: Option<*mut c_void>,
+    pub(super) shown: Option<Front>,
+    pub(super) pending: Option<Front>,
+    #[cfg(all(feature = "vulkan", target_os = "linux"))]
+    pub(super) scan: scan::Pool,
     pub(super) set: bool,
     /// how many pictures stayed up for 1, 2, 3 and 4 or more panel
     /// refreshes, logged every few seconds: at an even frame rate they all
@@ -492,6 +502,9 @@ macro_rules! call {
         function($($value),*)
     }};
 }
+
+#[cfg(all(feature = "vulkan", target_os = "linux"))]
+pub(super) mod scan;
 
 impl Kms {
     /// SAFETY: plain libdrm and GBM calls on the descriptor and device this
@@ -655,7 +668,7 @@ impl Kms {
         if surface.is_null() {
             return Err("no GBM surface".into());
         }
-        Ok(Kms { drm, gbm, fd, device, surface, crtc, connector, mode, second, shown: None, pending: None, set: false, held: [0; 4], held_since: std::time::Instant::now(), last_flip: 0, asked: 0, slack: (0, 0), came: 0, lead: 0.0 })
+        Ok(Kms { drm, gbm, fd, device, surface, crtc, connector, mode, second, shown: None, pending: None, #[cfg(all(feature = "vulkan", target_os = "linux"))] scan: scan::Pool::default(), set: false, held: [0; 4], held_since: std::time::Instant::now(), last_flip: 0, asked: 0, slack: (0, 0), came: 0, lead: 0.0 })
     }
 
     /// the size of the picture, both panels' when there are two.
@@ -669,7 +682,13 @@ impl Kms {
         let Some(pending) = self.pending.take() else { return Ok(()) };
         // SAFETY: as in open, on the descriptor and buffers this holds
         unsafe {
-            let mut context = DrmEventContext { version: 2, vblank_handler: None, page_flip_handler: Some(flipped) };
+            let mut context = DrmEventContext {
+                version: if cfg!(all(feature = "vulkan", target_os = "linux")) { 3 } else { 2 },
+                vblank_handler: None,
+                page_flip_handler: Some(flipped),
+                #[cfg(all(feature = "vulkan", target_os = "linux"))]
+                page_flip_handler2: Some(scan::event),
+            };
             let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
             // both panels' flips, when there are two
             let wanted = if self.second.is_some() { 3 } else { 1 };
@@ -708,7 +727,19 @@ impl Kms {
                     self.held_since = std::time::Instant::now();
                 }
             }
-            if let Some(bo) = self.shown.replace(pending) {
+            #[cfg(all(feature = "vulkan", target_os = "linux"))]
+            if FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed) & wanted != wanted
+                && (matches!(pending, Front::Direct { .. }) || matches!(self.shown, Some(Front::Direct { .. })))
+            {
+                scan::deactivate(self);
+                self.scan.disabled = true;
+                if matches!(pending, Front::Gbm(_)) {
+                    self.shown = Some(pending);
+                }
+                log::error!("VOP2 missing dual KMS event, reverting to GLES");
+                return Ok(());
+            }
+            if let Some(Front::Gbm(bo)) = self.shown.replace(pending) {
                 call!(self.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), self.surface, bo);
             }
         }
@@ -719,7 +750,7 @@ impl Kms {
     /// blank, waiting only for a flip still queued from before. no sooner than
     /// as many refreshes after the last as the game's frames between them, two
     /// at most.
-    pub(super) fn flip(&mut self, frames: u32) -> Result<(), String> {
+    pub(super) fn pace(&mut self, frames: u32) -> Result<bool, String> {
         let came = monotonic_micros();
         self.settle()?;
         self.came = came;
@@ -733,6 +764,13 @@ impl Kms {
                 paced = true;
             }
         }
+        Ok(paced)
+    }
+
+    pub(super) fn flip(&mut self, frames: u32) -> Result<(), String> {
+        let paced = self.pace(frames)?;
+        #[cfg(all(feature = "vulkan", target_os = "linux"))]
+        scan::deactivate(self);
         // SAFETY: as in open, the buffer object is the surface's front one
         unsafe {
             let bo = call!(self.gbm, "gbm_surface_lock_front_buffer", fn(*mut c_void) -> *mut c_void, self.surface);
@@ -805,11 +843,11 @@ impl Kms {
                     }
                 }
                 self.set = true;
-                self.shown = Some(bo);
+                self.shown = Some(Front::Gbm(bo));
             } else if call!(self.drm, "drmModePageFlip", fn(i32, u32, u32, u32, *mut c_void) -> i32, self.fd, self.crtc, fb, 1, std::ptr::without_provenance_mut(1)) == 0 {
                 // a held picture says nothing of how early pictures come
                 self.asked = if paced { 0 } else { monotonic_micros() };
-                self.pending = Some(bo);
+                self.pending = Some(Front::Gbm(bo));
                 // the bottom panel flips to the same picture; were it still
                 // busy, it is set there now, as the buffer it shows goes
                 if let Some((crtc, mut connector, mut mode)) = self.second {

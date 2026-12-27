@@ -38,6 +38,13 @@ pub fn lm14_shadow_d32_always() -> bool {
 pub fn lm14_shadow_d32() -> bool {
     lm14_shadow_d32_always() || (active() && MODE.load(Ordering::Acquire) == 8)
 }
+pub fn vop2_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZAKURO_VOP2_SCANOUT").as_deref() == Ok("1"))
+}
+pub fn vop2_scanout() -> bool {
+    vop2_always() || (active() && MODE.load(Ordering::Acquire) == 9)
+}
 pub fn note_lm14_draw() { LM14_SH_DRAWS.fetch_add(1, Ordering::Relaxed); }
 pub fn note_lm14_resolve(was_clear: bool) {
     if was_clear {
@@ -117,6 +124,7 @@ pub fn tick() {
         Some("candidate") | Some("lm12") if lm12() => 4,
         Some("split") => 3,
         Some("shadow_d32") => 8,
+        Some("vop2") => 9,
         _ => 0,
     };
     LM12_RUNS.store(0, Ordering::Relaxed);

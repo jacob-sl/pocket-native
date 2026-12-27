@@ -1446,6 +1446,11 @@ pub(super) struct Read {
     serial: u64,
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn confirmed(read: &Read) -> Result<(), String> {
+    VK.with_borrow(|v| v.as_ref().filter(|v| v.recorder.done >= read.serial).map(|_| ()).ok_or_else(|| "scanout fence failed".to_owned()))
+}
+
 /// whether the GPU is past a read, the draws held back staying so.
 pub(super) fn read_done(read: &Read) -> bool {
     VK.with(|vk| {
@@ -3359,6 +3364,90 @@ void main() {
         let program = self.compute_with_fragment(COPY_COMPUTE_SOURCE, Some(fragment))?;
         self.transfers.insert(KEY, program);
         Ok(program)
+    }
+
+    /// 1:1 90-degree rotation of both 3DS screens into native-resolution VOP2
+    /// overlay buffers (e.g. 800x480 + 640x480 at 2x); RK3568 VOP2 Esmart0/1
+    /// handles the linear upscale to 1024x614 + 1024x768 in dedicated hardware.
+    #[cfg(target_os = "linux")]
+    pub(super) fn scanout_vop2(&mut self, screens: [glow::Texture; 2], dests: [glow::Texture; 2], exts: [(u32, u32); 2], bgr: bool) -> Result<Option<Read>, String> {
+        if !self.device.paints {
+            return Ok(None);
+        }
+        for i in 0..2 {
+            let Some(src_img) = self.img(screens[i].0) else { return Ok(None); };
+            let Some(dst_img) = self.img(dests[i].0) else { return Ok(None); };
+            if src_img.format != vk::Format::R8G8B8A8_UNORM || dst_img.format != vk::Format::R8G8B8A8_UNORM {
+                return Ok(None);
+            }
+            if dst_img.extent != exts[i] || src_img.extent.0 < exts[i].1 || src_img.extent.1 < exts[i].0 {
+                return Ok(None);
+            }
+        }
+        let key = [0, 0, -11, i32::from(bgr), 0];
+        let program = if let Some(&p) = self.transfers.get(&key) {
+            p
+        } else {
+            let swz = if bgr { "bgr" } else { "rgb" };
+            let frag = format!(r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(location = 0) out vec4 painted;
+layout(binding = 2) uniform highp texture2D source;
+layout(binding = 4) uniform sampler nearest;
+uniform int dst_w;
+uniform int dst_h;
+void main() {{
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    ivec2 src_xy = ivec2(dst_h - 1 - p.y, dst_w - 1 - p.x);
+    painted = vec4(texelFetch(sampler2D(source, nearest), src_xy, 0).{swz}, 1.0);
+}}
+"#);
+            let p = self.compute_with_fragment(COPY_COMPUTE_SOURCE, Some(frag))?;
+            self.transfers.insert(key, p);
+            p
+        };
+        if self.computes.get(program.0).and_then(|c| c.paint.as_ref()).is_none() {
+            return Err("no graphics pipeline for scanout_vop2".into());
+        }
+        self.flush_clears(|t| screens.iter().any(|s| s.0 == t));
+        self.end_pass();
+        for tex in screens {
+            self.cow_materialize_alpha(tex.0)?;
+        }
+        let command = self.recorder.command;
+        for (idx, tex) in [screens[0], screens[1], dests[0], dests[1]].into_iter().enumerate() {
+            let b = self.images.get(tex.0).ok_or("missing vop2 scan image")?.backing;
+            let image = &mut self.backings.get_mut(b).ok_or("missing vop2 scan backing")?.image;
+            if idx >= 2 {
+                image.layout = vk::ImageLayout::UNDEFINED;
+            }
+            self.device.transition(command, image, vk::ImageLayout::GENERAL);
+        }
+        self.device.barrier(command);
+        let (_, dc, _) = self.painter.ok_or("no vop2 scanout pass")?;
+        let layout = self.compute_layout.as_ref().ok_or("no vop2 scanout layout")?.pipeline;
+        for i in 0..2 {
+            let paint = self.computes.get(program.0).and_then(|c| c.paint.as_ref()).ok_or("missing vop2 paint")?;
+            let (w, h) = exts[i];
+            Self::draw_copy(
+                &self.device,
+                &mut self.recorder,
+                &mut self.backings,
+                (paint, dc, layout, self.nearest),
+                [screens[i], dests[i]].map(|t| self.images.get(t.0).expect("checked").backing),
+                &[("dst_w", &[w as i32]), ("dst_h", &[h as i32])],
+                [0, 0, w as i32, h as i32],
+            )?;
+            self.recorder.recorded += 1;
+            self.device.barrier(command);
+        }
+        let serial = self.recorder.serial;
+        crate::prof::event(|s| {
+            use std::fmt::Write;
+            let _ = write!(s, "plane serial={serial} dst={}/{} ext={}x{}+{}x{} path=vop2", dests[0].0, dests[1].0, exts[0].0, exts[0].1, exts[1].0, exts[1].1);
+        });
+        Ok(Some(Read { staging: None, extent: exts[0], serial }))
     }
 
     /// a screen drawn into a display buffer's image of its size, what that
