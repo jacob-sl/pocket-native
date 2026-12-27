@@ -78,13 +78,23 @@ fn release_retiring_bar(k: &mut Kms) {
     }
 }
 
-fn is_letterbox_overlay(ov: &crate::Overlay, fit: Fit) -> bool {
-    if !ov.whole || ov.bottom {
+fn overlay_fit_and_space(ov: &crate::Overlay, fit: Fit, layout: (i32, i32)) -> (Fit, (i32, i32)) {
+    if ov.whole {
+        (fit, layout)
+    } else {
+        let down = if stacked() || layout.1 > layout.0 { 0 } else { (layout.1 - 480) / 2 };
+        (fit.inset((layout.0 - 640) / 2, down), (640, 480))
+    }
+}
+
+fn is_letterbox_overlay(ov: &crate::Overlay, fit: Fit, layout: (i32, i32)) -> bool {
+    if ov.bottom {
         return false;
     }
+    let (ov_fit, _) = overlay_fit_and_space(ov, fit, layout);
     for mesh in &ov.meshes {
         for v in &mesh.vertices {
-            let py = fit.top + v.position[1] * fit.scale;
+            let py = ov_fit.top + v.position[1] * ov_fit.scale;
             let in_top_strip = py >= -1.0 && py <= 77.5;
             let in_bot_strip = py >= 690.5 && py <= 768.5;
             if !in_top_strip && !in_bot_strip {
@@ -529,7 +539,8 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, 
         return None;
     }
     let (w, h) = layout_size();
-    let fit = Fit::new((w as i32, h as i32), (1024, 1536));
+    let layout = (w as i32, h as i32);
+    let fit = Fit::new(layout, (1024, 1536));
     let mut screens: [Option<(glow::Texture, (u32, u32))>; 2] = [None, None];
     let mut overlay: Option<Arc<crate::Overlay>> = None;
     for part in parts {
@@ -551,7 +562,7 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, 
                 }
                 screens[n] = Some((*texture, (screen[0] as u32, screen[1] as u32)));
             }
-            Part::Overlay(ov) if overlay.is_none() && is_letterbox_overlay(ov, fit) => {
+            Part::Overlay(ov) if overlay.is_none() && is_letterbox_overlay(ov, fit, layout) => {
                 overlay = Some(ov.clone());
             }
             _ => {
@@ -612,7 +623,7 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
                     let h = overlay_hash(ov);
                     let dirty = !k.scan.overlay_active
                         || k.scan.bar_hash != Some(h)
-                        || !ov.textures.is_empty()
+                        || ov.textures.iter().any(|t| t.offset.is_some())
                         || !ov.free.is_empty();
                     (paced, dirty, Some(h))
                 }
@@ -624,6 +635,7 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
                 let layout = layout_size();
                 let layout = (layout.0 as i32, layout.1 as i32);
                 let fit = Fit::new(layout, (1024, 1536));
+                let (ov_fit, ov_space) = overlay_fit_and_space(ov, fit, layout);
                 disturb();
                 unsafe {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -636,7 +648,7 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
                     gl.color_mask(true, true, true, true);
                     gl.clear_color(0.0, 0.0, 0.0, 1.0);
                     gl.clear(glow::COLOR_BUFFER_BIT);
-                    draw_overlay(&gl, panel, ov, 1536, fit, layout)?;
+                    draw_overlay(&gl, panel, ov, 1536, ov_fit, ov_space)?;
                     if panel.egl.egl.SwapBuffers(panel.egl.display, panel.egl.surface()) == 0 {
                         return Err("could not swap VOP2 status bar buffer".into());
                     }

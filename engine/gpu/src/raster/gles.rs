@@ -4554,7 +4554,7 @@ impl Gles {
     /// the copies made from them.
     fn let_go_of<M: GpuMemory>(&mut self, memory: &mut M, old: &[usize]) -> Result<(), String> {
         let dirty = old.iter().copied().filter(|&i| self.surfaces[i].dirty.is_some()).collect();
-        self.write_back(memory, dirty)?;
+        self.write_back_why(memory, dirty, "let_go_of")?;
         let mut remap = vec![None; self.surfaces.len()];
         let mut kept = 0;
         for (i, slot) in remap.iter_mut().enumerate() {
@@ -4655,7 +4655,7 @@ impl Gles {
         self.take_others(memory, texture)?;
         if !self.texture_source(texture).is_some_and(|(index, row)| drawn_over(&self.surfaces[index], row, texture.height)) {
             if let Some((pieces, apart)) = self.retiled_sources(texture) {
-                self.write_back(memory, apart)?;
+                self.write_back_why(memory, apart, "retiled")?;
                 return self.copy_retiled(memory, texture, pieces);
             }
         }
@@ -6436,7 +6436,7 @@ impl Gles {
         let others = self.adopt_all(memory, index, rows)?;
         let others = self.drop_gone(memory, index, others);
         if !others.is_empty() {
-            self.write_back(memory, others)?;
+            self.write_back_why(memory, others, "surface_rows")?;
         }
         self.settle(index, rows);
         let holds = self.surfaces[index].holds();
@@ -7201,7 +7201,7 @@ impl Gles {
             !took
         });
         if !partial.is_empty() {
-            self.write_back(memory, partial)?;
+            self.write_back_why(memory, partial, "take_others")?;
         }
         Ok(())
     }
@@ -7314,7 +7314,7 @@ impl Gles {
             return worker.run(|| self.flush(memory));
         }
         let dirty = (0..self.surfaces.len()).filter(|&i| self.surfaces[i].dirty.is_some()).collect();
-        self.write_back(memory, dirty)?;
+        self.write_back_why(memory, dirty, "flush")?;
         self.end_batch();
         Ok(())
     }
@@ -7476,7 +7476,7 @@ impl Gles {
         }
         let overlapping: Vec<usize> = (0..self.surfaces.len()).filter(|&i| self.surfaces[i].overlaps(addr, len)).collect();
         let dirty: Vec<usize> = overlapping.iter().copied().filter(|&i| self.surfaces[i].dirty_overlaps(addr, len)).collect();
-        self.write_back(memory, dirty)?;
+        self.write_back_why(memory, dirty, "sync")?;
         for i in overlapping {
             self.surfaces[i].checked = false;
         }
@@ -7706,7 +7706,11 @@ impl Gles {
         }
     }
 
-    fn write_back<M: GpuMemory>(&mut self, memory: &mut M, mut dirty: Vec<usize>) -> Result<(), String> {
+    fn write_back<M: GpuMemory>(&mut self, memory: &mut M, dirty: Vec<usize>) -> Result<(), String> {
+        self.write_back_why(memory, dirty, "other")
+    }
+
+    fn write_back_why<M: GpuMemory>(&mut self, memory: &mut M, mut dirty: Vec<usize>, why: &'static str) -> Result<(), String> {
         dirty.retain(|&i| self.surfaces[i].dirty.is_some());
         // nothing to write, the GL thread's work needn't be waited on
         if dirty.is_empty() {
@@ -7715,7 +7719,7 @@ impl Gles {
         if !self.worker.here() {
             let worker = self.worker.clone();
             wait_from("write_back");
-            return worker.run(|| self.write_back(memory, dirty));
+            return worker.run(|| self.write_back_why(memory, dirty, why));
         }
         let _timed = timed(5);
         sim_wait(&self.gl);
@@ -7744,7 +7748,7 @@ impl Gles {
             if crate::prof::active() {
                 crate::prof::event(|s| {
                     use std::fmt::Write;
-                    let _ = write!(s, "readback_src=write_back addr=0x{addr:08x} ext={width}x{height} kind={kind:?}");
+                    let _ = write!(s, "readback_src=write_back why={why} addr=0x{addr:08x} ext={width}x{height} kind={kind:?}");
                 });
             }
             let mut data = vec![0u8; (width * height * 4) as usize];

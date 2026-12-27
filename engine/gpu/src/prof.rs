@@ -187,7 +187,7 @@ pub fn event(line: impl FnOnce(&mut String)) {
     let now = now_us();
     if let Ok(mut guard) = STATE.lock() {
         if let Some(st) = guard.as_mut() {
-            if st.lines.len() < 40_000 {
+            if st.lines.len() < 400_000 {
                 let mut s = String::with_capacity(128);
                 let _ = write!(s, "{} ", now.saturating_sub(st.start_us));
                 line(&mut s);
