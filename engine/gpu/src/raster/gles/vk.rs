@@ -745,6 +745,11 @@ pub(super) struct VkExec {
     /// what copies are drawn with: the vertex shader, and a pass that does
     /// not load what the target held where they go
     painter: Option<(vk::ShaderModule, vk::RenderPass, vk::RenderPass)>,
+    /// Exp 14: hardware TBDR D32_SFLOAT shadow depth buffer and resolve pipelines
+    shadow_d32_buf: Option<ShadowD32Buf>,
+    shadow_d32_active: Option<ShadowD32Active>,
+    shadow_d32_paint_clear: Option<Paint>,
+    shadow_d32_paint_merge: Option<Paint>,
     /// display transfers' shaders by scale, flip and formats
     transfers: HashMap<[i32; 5], glow::Program>,
     /// float depth packed into bytes on the GPU, and where, by size
@@ -780,6 +785,75 @@ struct Compute {
     /// the same drawn
     paint: Option<Paint>,
 }
+
+static PAINTS_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn paints_enabled() -> bool {
+    PAINTS_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct ShadowD32Buf {
+    extent: (u32, u32),
+    d32_backing: NonZeroU32,
+    copy_backing: Option<NonZeroU32>,
+    pass_load: vk::RenderPass,
+    pass_clear: vk::RenderPass,
+    fb: vk::Framebuffer,
+}
+
+struct ShadowD32Active {
+    target: NonZeroU32,
+    extent: (u32, u32),
+    clear_px: Option<[u8; 4]>,
+}
+
+const SHADOW_D32_RESOLVE_CLEAR_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(location = 0) out vec4 painted;
+layout(binding = 2) uniform highp texture2D d32_tex;
+layout(binding = 4) uniform sampler nearest;
+uniform int kept_init;
+uniform int light_init;
+void main() {
+    float df = texelFetch(sampler2D(d32_tex, nearest), ivec2(gl_FragCoord.xy), 0).r;
+    uint d = uint(df * 16777215.0);
+    uint out_d = min(d, uint(kept_init));
+    painted = vec4(
+        float((out_d >> 16u) & 255u) / 255.0,
+        float((out_d >> 8u) & 255u) / 255.0,
+        float(out_d & 255u) / 255.0,
+        float(uint(light_init) & 255u) / 255.0
+    );
+}
+"#;
+
+const SHADOW_D32_RESOLVE_MERGE_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(location = 0) out vec4 painted;
+layout(binding = 2) uniform highp texture2D d32_tex;
+layout(binding = 3) uniform highp texture2D prev_tex;
+layout(binding = 4) uniform sampler nearest;
+void main() {
+    ivec2 pos = ivec2(gl_FragCoord.xy);
+    float df = texelFetch(sampler2D(d32_tex, nearest), pos, 0).r;
+    vec4 prev = texelFetch(sampler2D(prev_tex, nearest), pos, 0);
+    uint d = uint(df * 16777215.0);
+    uvec3 pb = uvec3(prev.rgb * 255.0 + 0.5);
+    uint kept_init = (pb.r << 16u) | (pb.g << 8u) | pb.b;
+    if (d < kept_init) {
+        painted = vec4(
+            float((d >> 16u) & 255u) / 255.0,
+            float((d >> 8u) & 255u) / 255.0,
+            float(d & 255u) / 255.0,
+            prev.a
+        );
+    } else {
+        painted = prev;
+    }
+}
+"#;
 
 struct Paint {
     fragment: vk::ShaderModule,
@@ -1463,6 +1537,7 @@ impl VkExec {
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         let nearest = unsafe { device.device.create_sampler(&info, None) }.map_err(vk_error("create a sampler"))?;
+        PAINTS_ENABLED.store(device.paints, std::sync::atomic::Ordering::Relaxed);
         log::info!("drawing with Vulkan on {}, {} {:?}", device.name, device.driver, device.caps);
         Ok(VkExec {
             device,
@@ -1516,6 +1591,10 @@ impl VkExec {
             computes: Slab::default(),
             compute_layout: None,
             painter: None,
+            shadow_d32_buf: None,
+            shadow_d32_active: None,
+            shadow_d32_paint_clear: None,
+            shadow_d32_paint_merge: None,
             transfers: HashMap::new(),
             depth_reader: None,
             shared: [None, None],
@@ -1675,6 +1754,9 @@ void main() {
         let Some(bk) = self.backings.get(old_b) else { return Ok(()) };
         if bk.refs <= 1 && !alpha_one {
             return Ok(());
+        }
+        if self.shadow_d32_active.is_some() {
+            self.flush_shadow_d32()?;
         }
         if self.recorder.pending_copies.iter().any(|c| c.src == id || c.dst == id) {
             self.flush_copies();
@@ -1877,18 +1959,203 @@ void main() {
         (self.recorder.pipeline, self.recorder.cache) = (vk::Pipeline::null(), Cache::default());
     }
 
+    fn ensure_shadow_d32_buf(&mut self, extent: (u32, u32)) -> Result<(), String> {
+        if self.shadow_d32_buf.as_ref().is_some_and(|b| b.extent == extent) {
+            return Ok(());
+        }
+        if let Some(old) = self.shadow_d32_buf.take() {
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(old.fb)));
+            self.release_backing(old.d32_backing);
+            if let Some(cb) = old.copy_backing {
+                self.release_backing(cb);
+            }
+        }
+        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
+        let mut d32_img = self.device.image_with(
+            vk::Format::D32_SFLOAT,
+            extent,
+            usage,
+            1,
+            false,
+            vk::ComponentMapping::default(),
+            false,
+        )?;
+        self.device.transition(self.recorder.command, &mut d32_img, vk::ImageLayout::GENERAL);
+        let d32_view = d32_img.view;
+        let d32_backing = self.backings.insert(Backing { image: d32_img, refs: 1, shareable: false });
+        let pass_load = self.pass(None, Some(vk::Format::D32_SFLOAT))?;
+        let pass_clear = match self.clearing.get(&(pass_load, [0, 1], 0)) {
+            Some(&p) => p,
+            None => {
+                let made = self.device.pass_with_ops(
+                    None,
+                    Some(vk::Format::D32_SFLOAT),
+                    [vk::AttachmentLoadOp::LOAD, vk::AttachmentLoadOp::CLEAR],
+                    [vk::AttachmentStoreOp::STORE; 2],
+                )?;
+                self.clearing.insert((pass_load, [0, 1], 0), made);
+                made
+            }
+        };
+        let fb = self.device.framebuffer(pass_load, &[d32_view], extent)?;
+        self.shadow_d32_buf = Some(ShadowD32Buf {
+            extent,
+            d32_backing,
+            copy_backing: None,
+            pass_load,
+            pass_clear,
+            fb,
+        });
+        Ok(())
+    }
+
+    fn flush_shadow_d32(&mut self) -> Result<(), String> {
+        let Some(active) = self.shadow_d32_active.take() else {
+            return Ok(());
+        };
+        self.recorder.end_3d_pass(&self.device);
+        let Some(tgt_b) = self.images.get(active.target).map(|s| s.backing) else {
+            return Ok(());
+        };
+        if self.compute_layout.is_none() {
+            self.compute_layout = Some(self.device.compute_layout()?);
+        }
+        if active.clear_px.is_some() {
+            if self.shadow_d32_paint_clear.is_none() {
+                self.shadow_d32_paint_clear = Some(self.paint(SHADOW_D32_RESOLVE_CLEAR_SOURCE)?);
+            }
+        } else if self.shadow_d32_paint_merge.is_none() {
+            self.shadow_d32_paint_merge = Some(self.paint(SHADOW_D32_RESOLVE_MERGE_SOURCE)?);
+        }
+        let (_, pass_dc, _) = self.painter.ok_or("no shadow_d32 resolve pass")?;
+        let layout = self.compute_layout.as_ref().ok_or("no compute layout")?.pipeline;
+        let push = self.device.push.as_ref().ok_or("no push descriptors")?;
+        let d32_backing = self.shadow_d32_buf.as_ref().ok_or("no shadow_d32 buffer")?.d32_backing;
+
+        // If merging with existing shadow contents, snapshot target -> copy_backing first.
+        let copy_sampled = if active.clear_px.is_none() {
+            let need_copy = self.shadow_d32_buf.as_ref().is_some_and(|b| b.copy_backing.is_none());
+            if need_copy {
+                let mut copy_img = self.device.image_with(
+                    vk::Format::R8G8B8A8_UNORM,
+                    active.extent,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    1,
+                    false,
+                    vk::ComponentMapping::default(),
+                    false,
+                )?;
+                self.device.transition(self.recorder.command, &mut copy_img, vk::ImageLayout::GENERAL);
+                let cb = self.backings.insert(Backing { image: copy_img, refs: 1, shareable: false });
+                if let Some(buf) = self.shadow_d32_buf.as_mut() {
+                    buf.copy_backing = Some(cb);
+                }
+            }
+            let cb = self.shadow_d32_buf.as_ref().and_then(|b| b.copy_backing).ok_or("no shadow_d32 copy backing")?;
+            let src_img = self.backings.get(tgt_b).ok_or("no target backing")?.image.image;
+            let (dst_img, sampled) = {
+                let img = &self.backings.get(cb).ok_or("no copy backing")?.image;
+                (img.image, img.sampled)
+            };
+            let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            let region = vk::ImageCopy::default()
+                .src_subresource(layers)
+                .dst_subresource(layers)
+                .extent(vk::Extent3D { width: active.extent.0, height: active.extent.1, depth: 1 });
+            let command = self.recorder.command;
+            self.device.barrier(command);
+            unsafe {
+                self.device.device.cmd_copy_image(command, src_img, vk::ImageLayout::GENERAL, dst_img, vk::ImageLayout::GENERAL, &[region]);
+            }
+            self.device.copied(command);
+            Some(sampled)
+        } else {
+            None
+        };
+
+        let tgt_fb = {
+            let target_img = &mut self.backings.get_mut(tgt_b).ok_or("no target backing")?.image;
+            if target_img.framebuffer == vk::Framebuffer::null() {
+                target_img.framebuffer = self.device.framebuffer(pass_dc, &[target_img.view], target_img.extent)?;
+            }
+            target_img.framebuffer
+        };
+        let d32_sampled = self.backings.get(d32_backing).ok_or("no d32 backing")?.image.sampled;
+        let extent = active.extent;
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: extent.0, height: extent.1 },
+        };
+        let info_d32 = [vk::DescriptorImageInfo::default().image_view(d32_sampled).image_layout(vk::ImageLayout::GENERAL)];
+        let info_prev = [vk::DescriptorImageInfo::default().image_view(copy_sampled.unwrap_or(d32_sampled)).image_layout(vk::ImageLayout::GENERAL)];
+        let info_smp = [vk::DescriptorImageInfo::default().sampler(self.nearest)];
+        let (pipeline, bytes, writes_arr, write_n) = if let Some([r, g, b, a]) = active.clear_px {
+            let paint = self.shadow_d32_paint_clear.as_ref().ok_or("no clear resolve paint")?;
+            let kept_init = ((r as i32) << 16) | ((g as i32) << 8) | (b as i32);
+            let light_init = a as i32;
+            let bytes = push_constants(&paint.constants, &[("kept_init", &[kept_init]), ("light_init", &[light_init])])?;
+            let w = [
+                vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info_d32),
+                vk::WriteDescriptorSet::default().dst_binding(4).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&info_smp),
+                vk::WriteDescriptorSet::default(),
+            ];
+            (paint.pipeline, bytes, w, 2usize)
+        } else {
+            let paint = self.shadow_d32_paint_merge.as_ref().ok_or("no merge resolve paint")?;
+            let w = [
+                vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info_d32),
+                vk::WriteDescriptorSet::default().dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info_prev),
+                vk::WriteDescriptorSet::default().dst_binding(4).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&info_smp),
+            ];
+            (paint.pipeline, Vec::new(), w, 3usize)
+        };
+        let begin = vk::RenderPassBeginInfo::default().render_pass(pass_dc).framebuffer(tgt_fb).render_area(area);
+        let command = self.recorder.command;
+        unsafe {
+            let d = &self.device.device;
+            self.device.barrier(command);
+            d.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
+            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            d.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.0 as f32, height: extent.1 as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            d.cmd_set_scissor(command, 0, &[area]);
+            push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, layout, 0, &writes_arr[..write_n]);
+            if !bytes.is_empty() {
+                d.cmd_push_constants(command, layout, vulkan::COPIES, 0, &bytes);
+            }
+            d.cmd_draw(command, 3, 1, 0, 0);
+            d.cmd_end_render_pass(command);
+            self.device.barrier(command);
+        }
+        (self.recorder.pipeline, self.recorder.cache) = (vk::Pipeline::null(), Cache::default());
+        self.recorder.recorded += 1;
+        crate::prof::note_lm14_resolve(active.clear_px.is_some());
+        if crate::prof::active() {
+            let (ser, tgt, was_clear) = (self.recorder.serial, active.target, active.clear_px.is_some() as u8);
+            crate::prof::event(|s| {
+                use std::fmt::Write;
+                let _ = write!(s, "shadow_d32_resolve serial={ser} target={tgt} ext={}x{} clear={was_clear}", extent.0, extent.1);
+            });
+        }
+        Ok(())
+    }
+
     fn end_pass(&mut self) -> Option<(NonZeroU32, NonZeroU32)> {
+        if let Err(e) = self.flush_shadow_d32() {
+            log::error!("flush_shadow_d32 failed in end_pass: {e}");
+        }
         let wasted = self.recorder.end_3d_pass(&self.device);
         self.flush_copies();
         wasted
     }
 
     fn submit_rec(&mut self) -> Result<(), String> {
+        self.flush_shadow_d32()?;
         self.flush_copies();
         self.recorder.submit(&self.device)
     }
 
     fn submit_rec_with(&mut self, wait: Option<vk::Semaphore>, signal: Option<vk::Semaphore>) -> Result<(), String> {
+        self.flush_shadow_d32()?;
         self.flush_copies();
         self.recorder.submit_with(&self.device, wait, signal)
     }
@@ -2941,6 +3208,9 @@ void main() {
     }
 
     pub(super) fn delete_texture(&mut self, texture: glow::Texture) {
+        if self.shadow_d32_active.as_ref().is_some_and(|a| a.target == texture.0) {
+            let _ = self.flush_shadow_d32();
+        }
         if self.recorder.pending_copies.iter().any(|c| c.dst == texture.0 || c.src == texture.0) {
             self.flush_copies();
         }
@@ -3012,6 +3282,9 @@ void main() {
     }
 
     pub(super) fn clear(&mut self, texture: glow::Texture, kind: Kind, pixel: &[u8]) {
+        if self.shadow_d32_active.as_ref().is_some_and(|a| a.target == texture.0) {
+            let _ = self.flush_shadow_d32();
+        }
         if !self.recorder.pending_copies.is_empty() {
             if self.recorder.pending_copies[0].dst == texture.0 {
                 self.recorder.pending_copies.clear();
@@ -3032,6 +3305,7 @@ void main() {
     }
 
     pub(super) fn finish(&mut self) -> Result<(), String> {
+        self.flush_shadow_d32()?;
         self.flush_copies();
         let serial = self.recorder.serial;
         self.recorder.wait(&self.device, serial)
@@ -3526,6 +3800,11 @@ void main() {
         } else if !self.prepass_run.is_empty() {
             self.flush_prepass()?;
         }
+        if let Some(active) = &self.shadow_d32_active {
+            if !job.shadow_d32 || job.shadow.map(|s| s.0) != Some(active.target) {
+                self.flush_shadow_d32()?;
+            }
+        }
         let attachments = |exec: &VkExec, target| exec.targets.get(target).map_or([None; 2], |target| [target.color, target.depth]);
         let mine = attachments(self, target);
         let mut sampled = [None; 7];
@@ -3684,8 +3963,20 @@ void main() {
         if viewport[2] <= 0 || viewport[3] <= 0 {
             return Ok(());
         }
-        if let Some(texture) = job.shadow {
-            self.atomic(texture.0)?;
+        let shadow_d32_target = (job.shadow_d32 && self.device.paints)
+            .then(|| job.shadow.map(|t| t.0))
+            .flatten();
+        if shadow_d32_target.is_none() && self.shadow_d32_active.is_some() {
+            self.flush_shadow_d32()?;
+        } else if let Some(sh_tex) = shadow_d32_target {
+            if self.shadow_d32_active.as_ref().is_some_and(|a| a.target != sh_tex) {
+                self.flush_shadow_d32()?;
+            }
+        }
+        if shadow_d32_target.is_none() {
+            if let Some(texture) = job.shadow {
+                self.atomic(texture.0)?;
+            }
         }
         // Ring allocation or a new lookup table can close the recorder
         // before the draw begins. Resolve all deferred copies first.
@@ -3931,252 +4222,333 @@ void main() {
         if self.inputs.buffer.buffer != inputs_buffer {
             return self.submit_mode(job, mode);
         }
-        let mut target_id = job.framebuffer.0;
-        let orig_target = self.targets.get(target_id).ok_or("no such framebuffer")?;
-        let (orig_color, orig_depth, orig_extent) = (orig_target.color, orig_target.depth, orig_target.extent);
-        let sampled = || job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0));
         let eff_depth_mask = match mode {
             PrepassMode::Normal => job.depth_mask,
             PrepassMode::DepthOnly => true,
             PrepassMode::ColorEqual => false,
         };
-        let writes_ds = eff_depth_mask || job.stencil.is_some_and(|(_, _, writable)| writable);
-        let [sx, sy, sw, sh] = job.scissor;
-        let (sx0, sy0) = (sx.clamp(0, orig_extent.0 as i32), sy.clamp(0, orig_extent.1 as i32));
-        let job_sc = vk::Rect2D {
-            offset: vk::Offset2D { x: sx0, y: sy0 },
-            extent: vk::Extent2D {
-                width: (sw - (sx0 - sx)).max(0).min(orig_extent.0 as i32 - sx0) as u32,
-                height: (sh - (sy0 - sy)).max(0).min(orig_extent.1 as i32 - sy0) as u32,
-            },
-        };
+        let (pipeline, color) = if let Some(sh_tex) = shadow_d32_target {
+            let extent = self.img(sh_tex).ok_or("no such shadow texture")?.extent;
+            let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
+            if self.shadow_d32_active.is_none() {
+                if let Some(wasted) = self.recorder.end_pass(&self.device) {
+                    self.ban_promotion(wasted);
+                }
+                if self.recorder.recorded >= SUBMIT_DRAWS {
+                    self.submit_rec()?;
+                }
+                let mut clear_px: Option<[u8; 4]> = None;
+                if let Some(pos) = self.clears.iter().position(|(t, ..)| *t == sh_tex) {
+                    let (_, kind, px) = self.clears.swap_remove(pos);
+                    if let Kind::Color(fmt) = kind {
+                        clear_px = Some(fmt.decode(&px));
+                    } else {
+                        self.clears.push((sh_tex, kind, px));
+                        self.flush_clears(|t| t == sh_tex);
+                    }
+                }
+                if clear_px.is_some() {
+                    self.cow_detach_overwrite(sh_tex)?;
+                } else {
+                    self.cow_detach_partial(sh_tex)?;
+                }
+                self.ensure_shadow_d32_buf(extent)?;
+                let (pass_clear, fb) = {
+                    let buf = self.shadow_d32_buf.as_ref().ok_or("no shadow_d32 buf")?;
+                    (buf.pass_clear, buf.fb)
+                };
+                let clear_val = [vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } }];
+                let info = vk::RenderPassBeginInfo::default()
+                    .render_pass(pass_clear)
+                    .framebuffer(fb)
+                    .render_area(whole)
+                    .clear_values(&clear_val);
+                self.device.barrier(self.recorder.command);
+                unsafe { self.device.device.cmd_begin_render_pass(self.recorder.command, &info, vk::SubpassContents::INLINE) };
+                self.recorder.pass = Some(NonZeroU32::MAX);
+                self.recorder.pass_area = whole;
+                self.recorder.pass_depth_ro = false;
+                self.recorder.pass_promoted = None;
+                self.recorder.pass_used_depth = false;
+                self.recorder.pass_had_shadow = true;
+                self.shadow_d32_active = Some(ShadowD32Active { target: sh_tex, extent, clear_px });
+                if crate::prof::active() {
+                    self.recorder.prof_draws = 0;
+                    self.recorder.prof_verts = 0;
+                    self.recorder.prof_shadow = 0;
+                    self.recorder.prof_pass_desc = format!(
+                        "serial={} target=shd32_{} ext={}x{} area=(0,0,{}x{}) col=0 dep=1 load=0/1 dstore=0 q={}",
+                        self.recorder.serial, sh_tex, extent.0, extent.1, extent.0, extent.1, crate::quarters()
+                    );
+                }
+            } else if self.recorder.pass.is_none() {
+                // Ring wrap submitted the command buffer mid-pass; resume D32 with LOAD.
+                let (pass_load, fb) = {
+                    let buf = self.shadow_d32_buf.as_ref().ok_or("no shadow_d32 buf")?;
+                    (buf.pass_load, buf.fb)
+                };
+                let info = vk::RenderPassBeginInfo::default()
+                    .render_pass(pass_load)
+                    .framebuffer(fb)
+                    .render_area(whole);
+                self.device.barrier(self.recorder.command);
+                unsafe { self.device.device.cmd_begin_render_pass(self.recorder.command, &info, vk::SubpassContents::INLINE) };
+                self.recorder.pass = Some(NonZeroU32::MAX);
+                self.recorder.pass_area = whole;
+                self.recorder.pass_depth_ro = false;
+                self.recorder.pass_promoted = None;
+                self.recorder.pass_used_depth = false;
+                self.recorder.pass_had_shadow = true;
+            }
+            let pass_load = self.shadow_d32_buf.as_ref().ok_or("no shadow_d32 buf")?.pass_load;
+            let baked = Baked { blend: None, color_mask: 0, depth_only: true };
+            let pipeline = self.pipeline(job.program.0, baked, pass_load, key)?;
+            self.recorder.recorded += 1;
+            (pipeline, None)
+        } else {
+            let mut target_id = job.framebuffer.0;
+            let orig_target = self.targets.get(target_id).ok_or("no such framebuffer")?;
+            let (orig_color, orig_depth, orig_extent) = (orig_target.color, orig_target.depth, orig_target.extent);
+            let sampled = || job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0));
+            let writes_ds = eff_depth_mask || job.stencil.is_some_and(|(_, _, writable)| writable);
+            let [sx, sy, sw, sh] = job.scissor;
+            let (sx0, sy0) = (sx.clamp(0, orig_extent.0 as i32), sy.clamp(0, orig_extent.1 as i32));
+            let job_sc = vk::Rect2D {
+                offset: vk::Offset2D { x: sx0, y: sy0 },
+                extent: vk::Extent2D {
+                    width: (sw - (sx0 - sx)).max(0).min(orig_extent.0 as i32 - sx0) as u32,
+                    height: (sh - (sy0 - sy)).max(0).min(orig_extent.1 as i32 - sy0) as u32,
+                },
+            };
 
-        // a pass with depth stays open for a draw into the same colors that
-        // leaves depth alone.
-        let mut merged_into_open = false;
-        if let Some(open_id) = self.recorder.pass {
-            if open_id != target_id && orig_color.is_some() && job.shadow.is_none() && orig_depth.is_none() && job.depth.is_none() && !writes_ds && job.stencil.is_none() {
-                if let Some(open_t) = self.targets.get(open_id) {
-                    if open_t.color == orig_color
-                        && open_t.extent == orig_extent
-                        && open_t.depth.is_some()
-                        && !sampled().any(|t| Some(t) == open_t.color || Some(t) == open_t.depth)
-                        && !self.clears.iter().any(|(t, ..)| Some(*t) == open_t.depth)
-                    {
-                        target_id = open_id;
-                        merged_into_open = true;
+            // a pass with depth stays open for a draw into the same colors that
+            // leaves depth alone.
+            let mut merged_into_open = false;
+            if let Some(open_id) = self.recorder.pass {
+                if open_id != target_id && orig_color.is_some() && job.shadow.is_none() && orig_depth.is_none() && job.depth.is_none() && !writes_ds && job.stencil.is_none() {
+                    if let Some(open_t) = self.targets.get(open_id) {
+                        if open_t.color == orig_color
+                            && open_t.extent == orig_extent
+                            && open_t.depth.is_some()
+                            && !sampled().any(|t| Some(t) == open_t.color || Some(t) == open_t.depth)
+                            && !self.clears.iter().any(|(t, ..)| Some(*t) == open_t.depth)
+                        {
+                            target_id = open_id;
+                            merged_into_open = true;
+                        }
                     }
                 }
             }
-        }
 
-        // colors drawn without depth and then with it, again and again: opened
-        // with it from the start, to stay in one pass.
-        let mut promoted_pair: Option<(NonZeroU32, NonZeroU32)> = None;
-        if !merged_into_open && self.recorder.pass.is_none_or(|open| open != target_id)
-            && !job.overwrite_scissor && job.shadow.is_none()
-            && orig_depth.is_none() && job.depth.is_none() && !writes_ds && job.stencil.is_none()
-        {
-            if let Some(c) = orig_color {
-                if !self.clears.iter().any(|(t, ..)| *t == c) {
-                    if let Some(&d) = self.partner_depth.get(&c) {
-                        if self.promote_depth.contains(&(c, d))
-                            && !sampled().any(|t| t == c || t == d)
-                            && !self.clears.iter().any(|(t, ..)| *t == d)
-                        {
-                            let found = self.targets.items.iter().enumerate().find_map(|(idx, t)| {
-                                let t = t.as_ref()?;
-                                (t.color == Some(c) && t.depth == Some(d) && t.extent == orig_extent)
-                                    .then(|| NonZeroU32::new(idx as u32 + 1).unwrap())
-                            });
-                            if let Some(partner_fb) = found {
-                                target_id = partner_fb;
-                                promoted_pair = Some((c, d));
+            // colors drawn without depth and then with it, again and again: opened
+            // with it from the start, to stay in one pass.
+            let mut promoted_pair: Option<(NonZeroU32, NonZeroU32)> = None;
+            if !merged_into_open && self.recorder.pass.is_none_or(|open| open != target_id)
+                && !job.overwrite_scissor && job.shadow.is_none()
+                && orig_depth.is_none() && job.depth.is_none() && !writes_ds && job.stencil.is_none()
+            {
+                if let Some(c) = orig_color {
+                    if !self.clears.iter().any(|(t, ..)| *t == c) {
+                        if let Some(&d) = self.partner_depth.get(&c) {
+                            if self.promote_depth.contains(&(c, d))
+                                && !sampled().any(|t| t == c || t == d)
+                                && !self.clears.iter().any(|(t, ..)| *t == d)
+                            {
+                                let found = self.targets.items.iter().enumerate().find_map(|(idx, t)| {
+                                    let t = t.as_ref()?;
+                                    (t.color == Some(c) && t.depth == Some(d) && t.extent == orig_extent)
+                                        .then(|| NonZeroU32::new(idx as u32 + 1).unwrap())
+                                });
+                                if let Some(partner_fb) = found {
+                                    target_id = partner_fb;
+                                    promoted_pair = Some((c, d));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        let target = self.targets.get(target_id).ok_or("no such framebuffer")?;
-        let (pass, extent, color, depth) = (target.pass, target.extent, target.color, target.depth);
-        let baked = Baked { blend: job.blend.map(|(config, _)| config), color_mask: job.color_mask, depth_only: color.is_none() };
-        let pipeline = self.pipeline(job.program.0, baked, pass, key)?;
-        let area_miss = self.recorder.pass == Some(target_id) && {
-            let a = self.recorder.pass_area;
-            job_sc.offset.x < a.offset.x
-                || job_sc.offset.y < a.offset.y
-                || job_sc.offset.x as u32 + job_sc.extent.width > a.offset.x as u32 + a.extent.width
-                || job_sc.offset.y as u32 + job_sc.extent.height > a.offset.y as u32 + a.extent.height
-        };
-        let depth_upgrade = self.recorder.pass == Some(target_id) && self.recorder.pass_depth_ro && writes_ds;
-        let has_pending_clear = self.recorder.pass == Some(target_id)
-            && self.clears.iter().any(|(t, ..)| Some(*t) == color || Some(*t) == depth);
-        if area_miss && !job.overwrite_scissor {
-            self.no_tight_area.insert((color, depth));
-        }
-        if depth_upgrade {
-            self.no_depth_ro.insert((color, depth));
-        }
-        if self.recorder.pass.is_some_and(|open| open != target_id)
-            || sampled().any(|texture| Some(texture) == color || Some(texture) == depth)
-            || area_miss
-            || depth_upgrade
-            || has_pending_clear
-            || (self.recorder.pass_had_shadow && job.shadow.is_none())
-        {
-            if let Some(wasted) = self.recorder.end_pass(&self.device) {
-                self.ban_promotion(wasted);
+            let target = self.targets.get(target_id).ok_or("no such framebuffer")?;
+            let (pass, extent, color, depth) = (target.pass, target.extent, target.color, target.depth);
+            let baked = Baked { blend: job.blend.map(|(config, _)| config), color_mask: job.color_mask, depth_only: color.is_none() };
+            let pipeline = self.pipeline(job.program.0, baked, pass, key)?;
+            let area_miss = self.recorder.pass == Some(target_id) && {
+                let a = self.recorder.pass_area;
+                job_sc.offset.x < a.offset.x
+                    || job_sc.offset.y < a.offset.y
+                    || job_sc.offset.x as u32 + job_sc.extent.width > a.offset.x as u32 + a.extent.width
+                    || job_sc.offset.y as u32 + job_sc.extent.height > a.offset.y as u32 + a.extent.height
+            };
+            let depth_upgrade = self.recorder.pass == Some(target_id) && self.recorder.pass_depth_ro && writes_ds;
+            let has_pending_clear = self.recorder.pass == Some(target_id)
+                && self.clears.iter().any(|(t, ..)| Some(*t) == color || Some(*t) == depth);
+            if area_miss && !job.overwrite_scissor {
+                self.no_tight_area.insert((color, depth));
             }
-        }
-        if self.clears.iter().any(|(texture, ..)| sampled().any(|bound| bound == *texture)) {
-            self.flush_clears(|texture| sampled().any(|bound| bound == texture));
-        }
-        // Materialize alpha_one on any 3D-sampled texture before beginning or binding into a 3D pass.
-        for tex in sampled() {
-            if self.slot_alpha_one(tex) {
-                self.cow_materialize_alpha(tex)?;
+            if depth_upgrade {
+                self.no_depth_ro.insert((color, depth));
             }
-        }
-        // a long run of draws goes to the GPU between passes, as GL's drivers
-        // send theirs, to be drawn while the rest are recorded
-        if self.recorder.pass.is_none() && self.recorder.recorded >= SUBMIT_DRAWS {
-            self.submit_rec()?;
-        }
-        self.recorder.recorded += 1;
-        let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
-        if self.recorder.pass.is_none() {
-            // what is cleared first need not be loaded
-            let mut values = [vk::ClearValue::default(); 2];
-            let mut cleared = [false; 2];
-            let clears = &mut self.clears;
-            clears.retain(|(texture, kind, pixel)| {
-                let Some(n) = [color, depth].iter().position(|attachment| *attachment == Some(*texture)) else { return true };
-                (values[n], cleared[n]) = (clear_value(*kind, pixel).1, true);
-                false
-            });
-            if let Some(c) = color {
-                if let Some(d) = depth {
-                    self.partner_depth.insert(c, d);
-                    if cleared == [false, false] && self.prev_color_only.remove(&c) == Some(true) {
-                        Self::reward_promotion_fields(&mut self.promote_balance, &mut self.promote_depth, (c, d));
-                    } else if cleared[0] || cleared[1] {
-                        self.prev_color_only.remove(&c);
-                    }
-                } else if !merged_into_open {
-                    if cleared[0] {
-                        self.prev_color_only.remove(&c);
-                    } else if self.partner_depth.contains_key(&c) {
-                        self.prev_color_only.insert(c, true);
-                    }
+            if self.recorder.pass.is_some_and(|open| open != target_id)
+                || sampled().any(|texture| Some(texture) == color || Some(texture) == depth)
+                || area_miss
+                || depth_upgrade
+                || has_pending_clear
+                || (self.recorder.pass_had_shadow && job.shadow.is_none())
+            {
+                if let Some(wasted) = self.recorder.end_pass(&self.device) {
+                    self.ban_promotion(wasted);
                 }
             }
-            // only the tiles drawn to are loaded, for a screen inside a bigger
-            // picture. not again where a draw went past them.
-            let render_area = if mode != PrepassMode::DepthOnly && cleared == [false, false] && !area_miss && job_sc.extent.width > 0 && job_sc.extent.height > 0 {
-                let ax0 = (job_sc.offset.x as u32) & !15;
-                let ay0 = (job_sc.offset.y as u32) & !15;
-                let ax1 = ((job_sc.offset.x as u32 + job_sc.extent.width + 15) & !15).min(extent.0);
-                let ay1 = ((job_sc.offset.y as u32 + job_sc.extent.height + 15) & !15).min(extent.1);
-                let tw = ax1.saturating_sub(ax0);
-                let th = ay1.saturating_sub(ay0);
-                let full_subscreen = tw == extent.0 && th >= extent.1 / 2 && th < extent.1
-                    && !self.no_tight_area.contains(&(color, depth));
-                if full_subscreen || job.overwrite_scissor {
-                    vk::Rect2D {
-                        offset: vk::Offset2D { x: ax0 as i32, y: ay0 as i32 },
-                        extent: vk::Extent2D { width: tw, height: th },
+            if self.clears.iter().any(|(texture, ..)| sampled().any(|bound| bound == *texture)) {
+                self.flush_clears(|texture| sampled().any(|bound| bound == texture));
+            }
+            // Materialize alpha_one on any 3D-sampled texture before beginning or binding into a 3D pass.
+            for tex in sampled() {
+                if self.slot_alpha_one(tex) {
+                    self.cow_materialize_alpha(tex)?;
+                }
+            }
+            // a long run of draws goes to the GPU between passes, as GL's drivers
+            // send theirs, to be drawn while the rest are recorded
+            if self.recorder.pass.is_none() && self.recorder.recorded >= SUBMIT_DRAWS {
+                self.submit_rec()?;
+            }
+            self.recorder.recorded += 1;
+            let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
+            if self.recorder.pass.is_none() {
+                // what is cleared first need not be loaded
+                let mut values = [vk::ClearValue::default(); 2];
+                let mut cleared = [false; 2];
+                let clears = &mut self.clears;
+                clears.retain(|(texture, kind, pixel)| {
+                    let Some(n) = [color, depth].iter().position(|attachment| *attachment == Some(*texture)) else { return true };
+                    (values[n], cleared[n]) = (clear_value(*kind, pixel).1, true);
+                    false
+                });
+                if let Some(c) = color {
+                    if let Some(d) = depth {
+                        self.partner_depth.insert(c, d);
+                        if cleared == [false, false] && self.prev_color_only.remove(&c) == Some(true) {
+                            Self::reward_promotion_fields(&mut self.promote_balance, &mut self.promote_depth, (c, d));
+                        } else if cleared[0] || cleared[1] {
+                            self.prev_color_only.remove(&c);
+                        }
+                    } else if !merged_into_open {
+                        if cleared[0] {
+                            self.prev_color_only.remove(&c);
+                        } else if self.partner_depth.contains_key(&c) {
+                            self.prev_color_only.insert(c, true);
+                        }
+                    }
+                }
+                // only the tiles drawn to are loaded, for a screen inside a bigger
+                // picture. not again where a draw went past them.
+                let render_area = if mode != PrepassMode::DepthOnly && cleared == [false, false] && !area_miss && job_sc.extent.width > 0 && job_sc.extent.height > 0 {
+                    let ax0 = (job_sc.offset.x as u32) & !15;
+                    let ay0 = (job_sc.offset.y as u32) & !15;
+                    let ax1 = ((job_sc.offset.x as u32 + job_sc.extent.width + 15) & !15).min(extent.0);
+                    let ay1 = ((job_sc.offset.y as u32 + job_sc.extent.height + 15) & !15).min(extent.1);
+                    let tw = ax1.saturating_sub(ax0);
+                    let th = ay1.saturating_sub(ay0);
+                    let full_subscreen = tw == extent.0 && th >= extent.1 / 2 && th < extent.1
+                        && !self.no_tight_area.contains(&(color, depth));
+                    if full_subscreen || job.overwrite_scissor {
+                        vk::Rect2D {
+                            offset: vk::Offset2D { x: ax0 as i32, y: ay0 as i32 },
+                            extent: vk::Extent2D { width: tw, height: th },
+                        }
+                    } else {
+                        whole
                     }
                 } else {
                     whole
+                };
+                let want_dc = color.is_some() && depth.is_none() && !cleared[0]
+                    && job.overwrite_scissor
+                    && render_area == job_sc
+                    && render_area.extent.width > 0 && render_area.extent.height > 0;
+                let load_key = [
+                    if cleared[0] { 1u8 } else if want_dc { 2u8 } else { 0u8 },
+                    if cleared[1] { 1u8 } else { 0u8 },
+                ];
+                if let Some(c) = color {
+                    if cleared[0] || (want_dc && render_area == whole) {
+                        self.cow_detach_overwrite(c)?;
+                    } else {
+                        self.cow_detach_partial(c)?;
+                    }
                 }
-            } else {
-                whole
-            };
-            let want_dc = color.is_some() && depth.is_none() && !cleared[0]
-                && job.overwrite_scissor
-                && render_area == job_sc
-                && render_area.extent.width > 0 && render_area.extent.height > 0;
-            let load_key = [
-                if cleared[0] { 1u8 } else if want_dc { 2u8 } else { 0u8 },
-                if cleared[1] { 1u8 } else { 0u8 },
-            ];
-            if let Some(c) = color {
-                if cleared[0] || (want_dc && render_area == whole) {
-                    self.cow_detach_overwrite(c)?;
-                } else {
-                    self.cow_detach_partial(c)?;
+                let framebuffer = self.resolve_target_fb(target_id)?;
+                let depth_ro = self.device.caps.store_op_none && depth.is_some() && !cleared[1] && !writes_ds && !self.no_depth_ro.contains(&(color, depth));
+                let depth_store = u8::from(depth_ro);
+                let pass = match ((load_key, depth_store), self.clearing.get(&(pass, load_key, depth_store))) {
+                    (([0, 0], 0), _) => pass,
+                    (_, Some(&pass)) => pass,
+                    _ => {
+                        let formats = self.passes.iter().find(|(_, known)| **known == pass).map(|(formats, _)| *formats).ok_or("a pass of no formats")?;
+                        let loads = load_key.map(|k| match k {
+                            1 => vk::AttachmentLoadOp::CLEAR,
+                            2 => vk::AttachmentLoadOp::DONT_CARE,
+                            _ => vk::AttachmentLoadOp::LOAD,
+                        });
+                        let stores = [
+                            vk::AttachmentStoreOp::STORE,
+                            if depth_ro { vk::AttachmentStoreOp::NONE } else { vk::AttachmentStoreOp::STORE },
+                        ];
+                        let made = self.device.pass_with_ops(formats.0, formats.1, loads, stores)?;
+                        self.clearing.insert((pass, load_key, depth_store), made);
+                        made
+                    }
+                };
+                let values = if color.is_none() { &values[1..] } else { &values[..] };
+                let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(render_area).clear_values(values);
+                unsafe { self.device.device.cmd_begin_render_pass(self.recorder.command, &info, vk::SubpassContents::INLINE) };
+                self.recorder.pass = Some(target_id);
+                self.recorder.pass_area = render_area;
+                self.recorder.pass_depth_ro = depth_ro;
+                self.recorder.pass_promoted = promoted_pair;
+                self.recorder.pass_used_depth = false;
+                if crate::prof::active() {
+                    self.recorder.prof_draws = 0;
+                    self.recorder.prof_verts = 0;
+                    self.recorder.prof_shadow = 0;
+                    self.recorder.prof_pass_desc = format!(
+                        "serial={} target={} ext={}x{} area=({},{},{}x{}) col={} dep={} load={}/{} dstore={} q={}",
+                        self.recorder.serial, target_id, extent.0, extent.1,
+                        render_area.offset.x, render_area.offset.y, render_area.extent.width, render_area.extent.height,
+                        color.is_some() as u8, depth.is_some() as u8,
+                        load_key[0], load_key[1], depth_store, crate::quarters()
+                    );
                 }
             }
-            let framebuffer = self.resolve_target_fb(target_id)?;
-            let depth_ro = self.device.caps.store_op_none && depth.is_some() && !cleared[1] && !writes_ds && !self.no_depth_ro.contains(&(color, depth));
-            let depth_store = u8::from(depth_ro);
-            let pass = match ((load_key, depth_store), self.clearing.get(&(pass, load_key, depth_store))) {
-                (([0, 0], 0), _) => pass,
-                (_, Some(&pass)) => pass,
-                _ => {
-                    let formats = self.passes.iter().find(|(_, known)| **known == pass).map(|(formats, _)| *formats).ok_or("a pass of no formats")?;
-                    let loads = load_key.map(|k| match k {
-                        1 => vk::AttachmentLoadOp::CLEAR,
-                        2 => vk::AttachmentLoadOp::DONT_CARE,
-                        _ => vk::AttachmentLoadOp::LOAD,
-                    });
-                    let stores = [
-                        vk::AttachmentStoreOp::STORE,
-                        if depth_ro { vk::AttachmentStoreOp::NONE } else { vk::AttachmentStoreOp::STORE },
-                    ];
-                    let made = self.device.pass_with_ops(formats.0, formats.1, loads, stores)?;
-                    self.clearing.insert((pass, load_key, depth_store), made);
-                    made
+            if orig_depth.is_some() || job.depth.is_some() || writes_ds || job.stencil.is_some() {
+                if !self.recorder.pass_used_depth {
+                    if let Some(pair) = self.recorder.pass_promoted {
+                        Self::reward_promotion_fields(&mut self.promote_balance, &mut self.promote_depth, pair);
+                    }
                 }
-            };
-            let values = if color.is_none() { &values[1..] } else { &values[..] };
-            let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(render_area).clear_values(values);
-            unsafe { self.device.device.cmd_begin_render_pass(self.recorder.command, &info, vk::SubpassContents::INLINE) };
-            self.recorder.pass = Some(target_id);
-            self.recorder.pass_area = render_area;
-            self.recorder.pass_depth_ro = depth_ro;
-            self.recorder.pass_promoted = promoted_pair;
-            self.recorder.pass_used_depth = false;
-            if crate::prof::active() {
-                self.recorder.prof_draws = 0;
-                self.recorder.prof_verts = 0;
-                self.recorder.prof_shadow = 0;
-                self.recorder.prof_pass_desc = format!(
-                    "serial={} target={} ext={}x{} area=({},{},{}x{}) col={} dep={} load={}/{} dstore={} q={}",
-                    self.recorder.serial, target_id, extent.0, extent.1,
-                    render_area.offset.x, render_area.offset.y, render_area.extent.width, render_area.extent.height,
-                    color.is_some() as u8, depth.is_some() as u8,
-                    load_key[0], load_key[1], depth_store, crate::quarters()
-                );
+                self.recorder.pass_used_depth = true;
             }
-        }
+            let mut i = 0;
+            while i < self.clears.len() {
+                let (texture, kind, pixel) = &self.clears[i];
+                if Some(*texture) != color && Some(*texture) != depth {
+                    i += 1;
+                    continue;
+                }
+                let (aspect, value) = clear_value(*kind, pixel);
+                let attachment = vk::ClearAttachment::default().aspect_mask(aspect).color_attachment(0).clear_value(value);
+                let rect = vk::ClearRect { rect: whole, base_array_layer: 0, layer_count: 1 };
+                unsafe { self.device.device.cmd_clear_attachments(self.recorder.command, &[attachment], &[rect]) };
+                self.clears.swap_remove(i);
+            }
+            (pipeline, color)
+        };
         let device = &self.device;
         let dynamic = device.dynamic.as_ref().ok_or("no extended dynamic state")?;
         let push = device.push.as_ref().ok_or("no push descriptors")?;
         let command = self.recorder.command;
-        if orig_depth.is_some() || job.depth.is_some() || writes_ds || job.stencil.is_some() {
-            if !self.recorder.pass_used_depth {
-                if let Some(pair) = self.recorder.pass_promoted {
-                    Self::reward_promotion_fields(&mut self.promote_balance, &mut self.promote_depth, pair);
-                }
-            }
-            self.recorder.pass_used_depth = true;
-        }
-        let mut i = 0;
-        while i < self.clears.len() {
-            let (texture, kind, pixel) = &self.clears[i];
-            if Some(*texture) != color && Some(*texture) != depth {
-                i += 1;
-                continue;
-            }
-            let (aspect, value) = clear_value(*kind, pixel);
-            let attachment = vk::ClearAttachment::default().aspect_mask(aspect).color_attachment(0).clear_value(value);
-            let rect = vk::ClearRect { rect: whole, base_array_layer: 0, layer_count: 1 };
-            unsafe { device.device.cmd_clear_attachments(command, &[attachment], &[rect]) };
-            self.clears.swap_remove(i);
-        }
         let cull = match &job.geometry {
             Submit::Shaded { cull, .. } => *cull,
             Submit::Triangles { .. } => 0,
@@ -4197,7 +4569,7 @@ void main() {
                 image_infos[unit] = ([vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)], [vk::DescriptorImageInfo::default().sampler(sampler)]);
             }
         }
-        let shadow_info = match job.shadow {
+        let shadow_info = match job.shadow.filter(|_| shadow_d32_target.is_none()) {
             Some(texture) => {
                 let view = self.images.get(texture.0).and_then(|s| self.backings.get(s.backing)).ok_or("no such shadow texture")?.image.atomic;
                 (cache.shadow != Some(view)).then(|| {
@@ -4277,12 +4649,17 @@ void main() {
                 device.device.cmd_set_blend_constants(command, &constant);
                 cache.constant = Some(constant_key);
             }
-            let depth_op = match mode {
-                PrepassMode::Normal => job.depth.and_then(|func| COMPARES.iter().position(|&f| f == func)).map_or(vk::CompareOp::ALWAYS, |i| COMPARE_OPS[i]),
-                PrepassMode::DepthOnly => vk::CompareOp::LESS_OR_EQUAL,
-                PrepassMode::ColorEqual => vk::CompareOp::EQUAL,
+            let (depth_en, depth_op, depth_wr) = if shadow_d32_target.is_some() {
+                (true, vk::CompareOp::LESS, true)
+            } else {
+                let op = match mode {
+                    PrepassMode::Normal => job.depth.and_then(|func| COMPARES.iter().position(|&f| f == func)).map_or(vk::CompareOp::ALWAYS, |i| COMPARE_OPS[i]),
+                    PrepassMode::DepthOnly => vk::CompareOp::LESS_OR_EQUAL,
+                    PrepassMode::ColorEqual => vk::CompareOp::EQUAL,
+                };
+                (job.depth.is_some(), op, eff_depth_mask)
             };
-            let depth_key = (job.depth.is_some(), depth_op.as_raw(), eff_depth_mask);
+            let depth_key = (depth_en, depth_op.as_raw(), depth_wr);
             if cache.depth != Some(depth_key) {
                 dynamic.cmd_set_depth_test_enable(command, depth_key.0);
                 dynamic.cmd_set_depth_compare_op(command, depth_op);
@@ -4299,7 +4676,7 @@ void main() {
                     }
                 }
             }
-            match job.stencil {
+            match if shadow_d32_target.is_some() { None } else { job.stencil } {
                 Some(stencil @ (test, op, writable)) if cache.stencil != Some(stencil) => {
                     dynamic.cmd_set_stencil_test_enable(command, true);
                     dynamic.cmd_set_stencil_op(command, all, VK_STENCIL_OPS[(op & 7) as usize], VK_STENCIL_OPS[((op >> 8) & 7) as usize], VK_STENCIL_OPS[((op >> 4) & 7) as usize], COMPARE_OPS[((test >> 4) & 7) as usize]);
@@ -4389,8 +4766,12 @@ void main() {
                     self.recorder.prof_shadow += 1;
                 }
             }
-            if job.shadow.is_some() {
+            if shadow_d32_target.is_some() {
                 self.recorder.pass_had_shadow = true;
+                crate::prof::note_lm14_draw();
+            } else if job.shadow.is_some() {
+                self.recorder.pass_had_shadow = true;
+                crate::prof::note_lm14_cas();
             }
             self.recorder.stand_in += job.stand_in;
             if self.recorder.stand_in > super::STAND_IN_PIXELS {
@@ -4467,6 +4848,13 @@ impl Drop for VkExec {
                     device.device.destroy_pipeline(paint.pipeline, None);
                     device.device.destroy_shader_module(paint.fragment, None);
                 }
+            }
+            if let Some(buf) = self.shadow_d32_buf.take() {
+                device.device.destroy_framebuffer(buf.fb, None);
+            }
+            for paint in [self.shadow_d32_paint_clear.take(), self.shadow_d32_paint_merge.take()].into_iter().flatten() {
+                device.device.destroy_pipeline(paint.pipeline, None);
+                device.device.destroy_shader_module(paint.fragment, None);
             }
             if let Some((vertex, pass_dc, pass_ld)) = self.painter.take() {
                 device.device.destroy_shader_module(vertex, None);
@@ -4578,6 +4966,185 @@ mod tests {
     }
 
     #[test]
+    fn shadow_d32_matches_cas_bit_for_bit() {
+        let probe = match VkExec::new() {
+            Ok(exec) => exec,
+            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+        };
+        if !probe.device.paints || !probe.device.caps.fragment_stores {
+            return eprintln!("paints or fragment_stores unavailable, skipped");
+        }
+        drop(probe);
+
+        let (w, h) = (32u32, 32u32);
+        let unused = glow::NativeVertexArray(NonZeroU32::new(1).unwrap());
+
+        // Constant TEV stage 0 -> constant color (0, light, 0, 255)
+        let make_constants = |shadow_d32: bool, writes_depth: bool, depth_mode: u32| {
+            let mut c = [0u32; FRAGMENT_CONSTANTS];
+            c[0] = 0x000E_000E; // stage 0: constant color & alpha
+            c[1..6].fill(0x000F_000F); // stages 1..5: passthrough previous
+            c[12] = 0x0000_0000; // replace
+            c[27] = super::SHADOW_WRITE | if shadow_d32 { sources::SHADOW_D32_MARKER } else { 0 };
+            c[28] = if writes_depth { depth_mode } else { 0 };
+            c
+        };
+
+        let make_uniforms = |light_g: u8, depth_scale: f32, depth_offset: f32, shadow_bias: f32, shadow_att: f32| -> Arc<[u32]> {
+            let mut u = vec![0u32; UNIFORM_WORDS];
+            // flags is at word offset 12*4 + 4 + 3*4 = 64 -> flags.z = u[66], flags.w = u[67]
+            u[66] = depth_scale.to_bits();
+            u[67] = depth_offset.to_bits();
+            // colors[0] (stage 0 constant color) is at UNIFORM_WORDS - OPT_LIGHT_WORDS - FOG_WORDS - COLOR_WORDS
+            // Instead of hardcoding offset, compute exact offset from Draw UBO layout:
+            // tev[12]=48, misc=4, units[3]=12, flags=4, light_config=4, light_flags=4, lookups[7]=28,
+            // global_ambient=4, lights[8]*36=288, proctex[2]=8 => colors[0] starts at word 404!
+            let colors_base = 48 + 4 + 12 + 4 + 4 + 4 + 28 + 4 + 8 * 36 + 8;
+            u[colors_base + 1] = (light_g as f32 / 255.0).to_bits();
+            u[colors_base + 3] = 1.0f32.to_bits();
+            // colors[7]=28, reference=4 => fog starts at colors_base + 32
+            let fog_base = colors_base + 32;
+            u[fog_base + 2] = shadow_bias.to_bits();
+            u[fog_base + 3] = shadow_att.to_bits();
+            u.into()
+        };
+
+        let quad_tri = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32, w_val: f32| -> Vec<u8> {
+            let make = |x: f32, y: f32| {
+                let mut v = [0f32; 24];
+                v[..4].copy_from_slice(&[x * w_val, y * w_val, 0.0, w_val]);
+                v[4..8].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+                v[12..16].copy_from_slice(&[0.0, 0.0, z, 0.0]);
+                v
+            };
+            let verts = [make(x0, y0), make(x1, y0), make(x1, y1), make(x0, y0), make(x1, y1), make(x0, y1)];
+            verts.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        // Case 1: Clear path, Triangles, !w_buffer (writes_depth = false), partial scissor, non-0xFF clear
+        for (writes_depth, depth_mode, w_vals) in [
+            (false, 0u32, [1.0f32, 1.0, 1.0]),
+            (true, 1u32, [1.0f32, 1.5, 2.25]),
+        ] {
+            let run = |use_d32: bool| -> Vec<u8> {
+                let mut e = VkExec::new().unwrap();
+                let sh = e.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+                let b = e.texture(vk::Format::R8G8B8A8_UNORM, (1, 1)).unwrap();
+                e.upload(b, &[255, 255, 255, 255]).unwrap();
+                let fb = e.reserve_framebuffer();
+                e.make_target(fb, None, None, Some((w, h))).unwrap();
+                let c = make_constants(use_d32, writes_depth, depth_mode);
+                let frag = sources::fragment_source(&c, writes_depth, &[]);
+                let prog = e.program(sources::VERTEX_SOURCE, &frag).unwrap();
+                let uniforms = make_uniforms(0, 1.0, 1.0, 1.0, 0.0);
+                let uhash = words_hash(&uniforms);
+                // PICA RGBA8 byte order: [A, B, G, R] -> R=0xC0, G=0x12, B=0x34, A=0x7F
+                e.clear(sh, Kind::Color(ColorFormat::Rgba8), &[0x7F, 0x34, 0x12, 0xC0]);
+
+                let draws = [
+                    (quad_tri(-1.0, 0.5, -1.0, 1.0, 0.85, w_vals[0]), [0, 0, w as i32, h as i32]),
+                    (quad_tri(-0.5, 1.0, -0.8, 0.8, 0.42, w_vals[1]), [4, 4, (w - 8) as i32, (h - 8) as i32]),
+                    (quad_tri(-0.2, 0.4, -0.4, 0.6, 0.19, w_vals[2]), [0, 0, w as i32, h as i32]),
+                    (quad_tri(-0.2, 0.4, -0.4, 0.6, 0.19, w_vals[2]), [0, 0, w as i32, h as i32]), // exact tie
+                ];
+                for (verts, sc) in draws {
+                    e.draw(DrawJob {
+                        occlusion: None, framebuffer: fb, program: prog, fingerprint: 0,
+                        depth_range: (0.0, 1.0), scissor: sc, color_mask: 0xF, blend: None,
+                        depth: None, depth_mask: false, stencil: None, bound: [(b, None); 6], cube: None,
+                        uniforms: uniforms.clone(), uniforms_hash: uhash,
+                        vertex_array: unused, shaded_array: unused,
+                        geometry: Submit::Triangles { viewport: [0, 0, w as i32, h as i32], vertices: verts, count: 6 },
+                        targets: [None, None], sources: [None; 3], tables: None, shadow: Some(sh),
+                        overwrite_scissor: false, stand_in: 0, zprepass_safe: false, shadow_d32: use_d32,
+                    }).unwrap();
+                }
+                e.read(sh, 4).unwrap()
+            };
+            let cas = run(false);
+            let d32 = run(true);
+            assert!(cas.chunks_exact(4).any(|p| p != [0xC0, 0x12, 0x34, 0x7F]), "test drew nothing");
+            assert!(cas.chunks_exact(4).any(|p| p == [0xC0, 0x12, 0x34, 0x7F]), "test had no untouched px");
+            assert_eq!(d32, cas, "shadow_d32 mismatch (writes_depth={writes_depth}, depth_mode={depth_mode})");
+        }
+
+        // Case 2: Shaded w_buffer (DEPTH_MODE = 3, exact LM2 pass_49 formula!)
+        // + Merge path: opaque -> dimmed (CAS) -> opaque (shadow_d32_paint_merge)
+        let shaded_vs = r#"#version 310 es
+precision highp float;
+layout(location = 0) in vec4 in_0;
+void main() {
+    gl_Position = in_0;
+}
+"#;
+        let run_lm2_and_merge = |use_d32: bool| -> Vec<u8> {
+            let mut e = VkExec::new().unwrap();
+            let sh = e.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+            let b = e.texture(vk::Format::R8G8B8A8_UNORM, (1, 1)).unwrap();
+            e.upload(b, &[255, 255, 255, 255]).unwrap();
+            let fb = e.reserve_framebuffer();
+                e.make_target(fb, None, None, Some((w, h))).unwrap();
+
+            let c_opq = make_constants(use_d32, true, 3);
+            let prog_opq = e.program(shaded_vs, &sources::fragment_source(&c_opq, true, &[])).unwrap();
+            let c_dim = make_constants(false, true, 3);
+            let prog_dim = e.program(shaded_vs, &sources::fragment_source(&c_dim, true, &[])).unwrap();
+
+            let u_opq = make_uniforms(0, 1.0, 1.0, 1.0, 0.5);
+            let u_dim = make_uniforms(128, 1.0, 1.0, 1.0, 0.5);
+            let shading: Arc<[u32]> = vec![0u32; 4].into();
+            let sh_hash = words_hash(&shading);
+
+            e.clear(sh, Kind::Color(ColorFormat::Rgba8), &[0xFF, 0xFF, 0xFF, 0xFF]);
+
+            let make_shaded = |prog: glow::Program, u: &Arc<[u32]>, x0: f32, x1: f32, z_clip: f32, w_val: f32, d32_flag: bool| {
+                // Note: vulkan_glsl leaves `gl_Position = in_0` untouched, so NDC z = z_clip / w_val in [0, 1].
+                let pts = [
+                    [x0 * w_val, -w_val, z_clip, w_val],
+                    [x1 * w_val, -w_val, z_clip, w_val],
+                    [x1 * w_val,  w_val, z_clip, w_val],
+                    [x0 * w_val,  w_val, z_clip, w_val],
+                ];
+                let bytes: Vec<u8> = pts.iter().flatten().flat_map(|f| f.to_le_bytes()).collect();
+                let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+                DrawJob {
+                    occlusion: None, framebuffer: fb, program: prog, fingerprint: 0,
+                    depth_range: (0.0, 1.0), scissor: [0, 0, w as i32, h as i32], color_mask: 0xF, blend: None,
+                    depth: None, depth_mask: false, stencil: None, bound: [(b, None); 6], cube: None,
+                    uniforms: u.clone(), uniforms_hash: words_hash(u),
+                    vertex_array: unused, shaded_array: unused,
+                    geometry: Submit::Shaded {
+                        viewport: [0, 0, w as i32, h as i32], cull: 0,
+                        uniforms_hash: sh_hash, uniforms: shading.clone(),
+                        attributes: Attributes::Fetched {
+                            bytes,
+                            slots: vec![Attribute::Array { offset: 0, ty: 3, count: 4, stride: 16 }],
+                        },
+                        indices, count: 6, range: (0, 3), resident_indices: None,
+                    },
+                    targets: [None, None], sources: [None; 3], tables: None, shadow: Some(sh),
+                    overwrite_scissor: false, stand_in: 0, zprepass_safe: false, shadow_d32: d32_flag,
+                }
+            };
+
+            // Note: gl_FragCoord.w = 1/w_val, so depth = (-z_ndc * 1.0 + 1.0) * w_val.
+            // 1. Opaque draw at depth (-0.4 + 1.0) * 1.0 = 0.60 (uses clear-resolve path)
+            e.draw(make_shaded(prog_opq, &u_opq, -1.0, 0.8, 0.4, 1.0, use_d32)).unwrap();
+            // 2. Dimmed CAS draw in front at depth (-0.5 + 1.0) * 0.8 = 0.40 < 0.60 (flushes D32, dims A, keeps kept=0.60!)
+            e.draw(make_shaded(prog_dim, &u_dim, -0.6, 0.6, 0.40, 0.8, false)).unwrap();
+            // 3. Opaque draw after CAS at depth (-0.3 + 1.0) * 0.7 = 0.49 < 0.60 (uses merge-resolve path, updates kept=0.49 while preserving dimmed A!)
+            e.draw(make_shaded(prog_opq, &u_opq, -0.3, 1.0, 0.21, 0.7, use_d32)).unwrap();
+
+            e.read(sh, 4).unwrap()
+        };
+        let cas = run_lm2_and_merge(false);
+        let d32 = run_lm2_and_merge(true);
+        assert!(cas.chunks_exact(4).any(|p| p[3] < 0xFF), "dimmed CAS draw did not dim alpha");
+        assert!(cas.chunks_exact(4).any(|p| p[0] < 0x80 && p[3] < 0xFF), "merge draw did not update depth while preserving dimmed alpha");
+        assert_eq!(d32, cas, "shadow_d32 LM2 w_buffer + merge path mismatch");
+    }
+
+    #[test]
     fn zprepass_0808_cmask7_preserves_dst_alpha_and_matches_base() {
         let mut modulate = [0u32; FRAGMENT_CONSTANTS];
         modulate[0] = 0x0000_0000;
@@ -4640,6 +5207,7 @@ mod tests {
                 overwrite_scissor: false,
                 stand_in: 0,
                 zprepass_safe: safe,
+                shadow_d32: false,
             };
 
             // Draw 0 (like LM2 0..7): opaque cmask=0xF writing A=127 on left half at z=0.9
@@ -4997,6 +5565,7 @@ mod tests {
             overwrite_scissor: false,
             stand_in: 0,
             zprepass_safe: false,
+            shadow_d32: false,
         };
         let full = [0, 0, SIZE, SIZE];
         let none = (h.blank, None);
@@ -5447,6 +6016,7 @@ mod tests_support {
             overwrite_scissor: false,
             stand_in: 0,
             zprepass_safe: false,
+            shadow_d32: false,
         }
     }
 }

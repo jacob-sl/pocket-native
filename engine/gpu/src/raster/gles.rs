@@ -1280,6 +1280,8 @@ struct DrawJob {
     /// true when the fragment shader has no discard/alpha-test, no gl_FragDepth write,
     /// no shadow write, and no w-buffer (safe for depth-only prepass).
     zprepass_safe: bool,
+    /// true when this opaque shadow draw runs in the hardware D32_SFLOAT TBDR shadow pass (Exp 14).
+    shadow_d32: bool,
 }
 
 impl DrawJob {
@@ -3029,7 +3031,7 @@ fn alike(a: &DrawJob, b: &DrawJob) -> bool {
         && b.tables.is_none()
         && (a.framebuffer, a.program, a.depth_range.0.to_bits(), a.depth_range.1.to_bits(), a.scissor, a.color_mask, a.blend, a.depth, a.depth_mask, a.stencil)
             == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
-        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow, a.zprepass_safe) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow, b.zprepass_safe)
+        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow, a.zprepass_safe, a.shadow_d32) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow, b.zprepass_safe, b.shadow_d32)
         // the uniforms by their hashes alone, as the GL thread takes them
         && a.uniforms_hash == b.uniforms_hash
 }
@@ -3407,6 +3409,7 @@ pub struct Gles {
     presenting: Arc<std::sync::atomic::AtomicUsize>,
     name: String,
     programs: rustc_hash::FxHashMap<ProgramKey, glow::Program>,
+    last_lm14_shadow_d32: bool,
     compiler: Option<Compiler>,
     shades: bool,
     translated: rustc_hash::FxHashMap<(VertexProgram, Option<u16>), Option<u64>>,
@@ -3659,6 +3662,7 @@ impl Gles {
                 presenting: Arc::default(),
                 name,
                 programs: Default::default(),
+                last_lm14_shadow_d32: false,
                 compiler: match vulkan() {
                     #[cfg(feature = "vulkan")]
                     true => Compiler::translator(vk(|vk| vk.maker())?),
@@ -8417,6 +8421,21 @@ impl Gles {
         let check = *CHECK.get_or_init(|| crate::switch("ZAKURO_CHECK_REUSE", "reused colour words checked"));
         let tables_changed = draw.lighting.is_some()
             && self.table_metrics.as_ref().is_none_or(|(g, _)| *g != draw.tables.generation());
+        let lm14_on = crate::prof::lm14_shadow_d32() && vulkan() && {
+            #[cfg(feature = "vulkan")]
+            { vk::paints_enabled() }
+            #[cfg(not(feature = "vulkan"))]
+            { false }
+        };
+        if self.last_lm14_shadow_d32 != lm14_on {
+            self.last_lm14_shadow_d32 = lm14_on;
+            self.fragment = None;
+        }
+        let shadow_d32 = lm14_on
+            && shadow_write
+            && !self.generic
+            && (r[REG_ALPHA_TEST] & 1) == 0
+            && crate::tev::TexEnv::read(r).constant_color().is_some_and(|c| c[1] == 0);
         if tables_changed {
             self.table_metrics = Some((draw.tables.generation(), draw.tables.opt_metrics()));
             self.fragment = None;
@@ -8458,6 +8477,9 @@ impl Gles {
 
             let sources = sources.map(|source| source.is_some());
             let (mut constants, mut lighting) = fragment_constants(r, enabled, split, sources, depth_flags, writes_depth, draw.lighting.map(|_| &words[LIGHTING_BASE..]));
+            if shadow_d32 {
+                constants[27] |= sources::SHADOW_D32_MARKER;
+            }
             let sec_mask = if draw.lighting.is_some() { sources::combiner_secondary_mask(&constants) & 7 } else { 7 };
             let opt_layout = match draw.lighting {
                 Some(lighting) => lighting.pack_opt_tail(&mut words, metrics, sec_mask),
@@ -8842,6 +8864,7 @@ impl Gles {
             overwrite_scissor,
             stand_in,
             zprepass_safe: !shadow_write && !writes_depth && (r[REG_ALPHA_TEST] & 1) == 0 && !depth_map.w_buffer,
+            shadow_d32: shadow_d32 && !generic,
         };
         self.worker.post_draw(job, self.gl);
         Ok(())
@@ -9435,7 +9458,7 @@ mod tests {
                     let job = DrawJob {
                         occlusion: None, framebuffer, program, fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
                         blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6], cube: None,
-                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, overwrite_scissor: false, stand_in: 0, zprepass_safe: false,
+                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, overwrite_scissor: false, stand_in: 0, zprepass_safe: false, shadow_d32: false,
                     };
                     job.submit(GlRef(gl)).unwrap();
                     let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, _, used)| (*buffer, *used == local.resident.draws)));
@@ -10135,7 +10158,7 @@ mod tests {
                     geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None,
                     overwrite_scissor: false,
                     stand_in: 0,
-                    zprepass_safe: false,
+                    zprepass_safe: false, shadow_d32: false,
                 },
                 GlRef(std::ptr::null()),
             )
