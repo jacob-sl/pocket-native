@@ -4129,28 +4129,31 @@ impl Gles {
             return None;
         }
         let (tile, len) = ((64 * kind.bytes()) as i64, texture.width * texture.height * kind.bytes());
-        let (across, tiles) = ((texture.width / 8) as i64, (texture.width / 8 * texture.height / 8) as i64);
+        let tiles = (texture.width / 8 * texture.height / 8) as i64;
         let (mut pieces, mut apart) = (Vec::new(), Vec::new());
         let shown = |s: &Surface| s.dirty_overlaps(texture.addr, len) && !self.surfaces.iter().any(|o| o.over(s, (texture.addr, texture.addr + len)));
         for (index, s) in self.surfaces.iter().enumerate().filter(|(_, s)| shown(s)) {
             // its dirty rows are what it drew, though others took rows of it
             let (first, last) = s.dirty?;
             let offset = s.addr as i64 - texture.addr as i64;
-            let other_across = (s.width / 8) as i64;
-            let run = across.min(other_across);
-            let (from, to) = ((offset / tile + first as i64 / 8 * other_across).max(0), (offset / tile + last as i64 / 8 * other_across).min(tiles));
             let fits = s.kind == kind
                 && s.tiled
                 && s.width % 8 == 0
                 && first % 8 == 0
                 && last % 8 == 0
                 && offset % tile == 0
-                && (other_across % across == 0 || across % other_across == 0)
-                && from % run == 0
-                && to % run == 0
-                && (from - offset / tile) % run == 0;
+                && s.tail_gap % (tile as u32) == 0;
             if !fits {
                 apart.push(index);
+                continue;
+            }
+            let other_across = (s.width / 8) as i64;
+            let valid_tiles = (s.size().saturating_sub(s.tail_gap) as i64) / tile;
+            let (from, to) = (
+                (offset / tile + first as i64 / 8 * other_across).max(0),
+                (offset / tile + (last as i64 / 8 * other_across).min(valid_tiles)).min(tiles),
+            );
+            if from >= to {
                 continue;
             }
             pieces.push((Some(index), offset / tile, from, to));
@@ -4167,7 +4170,7 @@ impl Gles {
                 return None;
             }
             if piece.2 > at {
-                if at % across != 0 || piece.2 % across != 0 {
+                if self.scaled() && !self.quarters.is_multiple_of(4) {
                     return None;
                 }
                 whole.push((None, 0, at, piece.2));
@@ -4767,15 +4770,16 @@ impl Gles {
     fn copy_retiled<M: GpuMemory>(&mut self, memory: &mut M, texture: &DrawnTexture, pieces: Vec<(Option<usize>, i64, i64, i64)>) -> Result<glow::Texture, String> {
         let (_, (copy, framebuffer)) = self.copy_objects(texture, (self.quarters, self.quarters))?;
         let (width, across) = (texture.width, (texture.width / 8) as i64);
-        let row_bytes = (width * 4) as usize;
-        let (mut runs, mut rows, mut bytes) = (Vec::with_capacity(pieces.len()), Vec::new(), Vec::new());
+        let (mut runs, mut spans, mut bytes) = (Vec::with_capacity(pieces.len()), Vec::new(), Vec::new());
         for (index, offset, from, to) in pieces {
             let Some(index) = index else {
-                let (first, last) = ((from / across * 8) as u32, (to / across * 8) as u32);
+                let count = (to - from) as usize;
+                bytes.extend_from_slice(&(from as u32).to_le_bytes());
+                bytes.extend_from_slice(&(to as u32).to_le_bytes());
                 let start = bytes.len();
-                bytes.resize(start + (last - first) as usize * row_bytes, 0);
-                memory.read(texture.addr + first * row_bytes as u32, &mut bytes[start..]);
-                rows.push((first, last, start));
+                bytes.resize(start + count * 256, 0);
+                memory.read(texture.addr + (from as u32) * 256, &mut bytes[start..]);
+                spans.push((from, to, start));
                 continue;
             };
             self.ensure_uniform_surface(index, true)?;
@@ -4786,39 +4790,93 @@ impl Gles {
         }
         let version = runs.iter().fold(0, |hash: u64, run| hash.rotate_left(17) ^ run.2);
         let stamp = (runs[0].1, version, 0x8000_0000 | runs.len() as u32);
+        let already_copied = self.copied.contains_key(texture);
         let drawn_again = self.copied.insert(*texture, stamp) != Some(stamp);
         let unchanged = self.over_drawing.get(texture).is_some_and(|before| *before == bytes);
         if !drawn_again && unchanged {
             return Ok(copy);
         }
-        // memory's rows the right way up, as the copy is
         let q = self.quarters;
-        let decoded: Vec<(u32, u32, Vec<u8>)> = rows
-            .iter()
-            .map(|&(first, last, start)| {
-                let mut out = vec![0u8; (last - first) as usize * row_bytes];
-                for y in first..last {
-                    for x in 0..width {
-                        let at = start + pixel_offset(true, x, y - first, width, 4);
-                        let o = ((y - first) * width + x) as usize * 4;
-                        out[o..o + 4].copy_from_slice(&ColorFormat::Rgba8.decode(&bytes[at..at + 4]));
-                    }
+        let scale = (q / 4).max(1) as usize;
+        let decoded: Vec<(u32, u32, u32, u32, Vec<u8>)> = if already_copied && unchanged {
+            Vec::new()
+        } else {
+            let mut out_rects = Vec::new();
+            for &(from, to, start) in &spans {
+                let mut tile_rects = Vec::new();
+                let mut cur = from;
+                if cur % across != 0 {
+                    let ty = cur / across;
+                    let tx0 = cur % across;
+                    let end = ((ty + 1) * across).min(to);
+                    tile_rects.push((tx0, ty, end - cur, 1i64));
+                    cur = end;
                 }
-                (first * q / 4, last * q / 4, enlarged(out, width, (q, q)))
-            })
-            .collect();
+                if cur + across <= to {
+                    let ty0 = cur / across;
+                    let nrows = (to - cur) / across;
+                    tile_rects.push((0, ty0, across, nrows));
+                    cur += nrows * across;
+                }
+                if cur < to {
+                    let ty = cur / across;
+                    tile_rects.push((0, ty, to - cur, 1i64));
+                }
+                for (tx0, ty0, tw, th) in tile_rects {
+                    let (pw, ph) = ((tw as usize) * 8 * scale, (th as usize) * 8 * scale);
+                    let mut out = vec![0u8; pw * ph * 4];
+                    for dy in 0..th {
+                        for dx in 0..tw {
+                            let tile_idx = (ty0 + dy) * across + (tx0 + dx);
+                            let t_off = start + ((tile_idx - from) as usize) * 256;
+                            for ly in 0u32..8 {
+                                for lx in 0u32..8 {
+                                    let at = t_off + pixel_offset(true, lx, ly, 8, 4);
+                                    let px = ColorFormat::Rgba8.decode(&bytes[at..at + 4]);
+                                    let base_x = ((dx as usize) * 8 + lx as usize) * scale;
+                                    let base_y = ((dy as usize) * 8 + ly as usize) * scale;
+                                    for sy in 0..scale {
+                                        let row_o = (base_y + sy) * pw + base_x;
+                                        for sx in 0..scale {
+                                            let o = (row_o + sx) * 4;
+                                            out[o..o + 4].copy_from_slice(&px);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out_rects.push((
+                        (tx0 as u32) * 8 * (scale as u32),
+                        (ty0 as u32) * 8 * (scale as u32),
+                        pw as u32,
+                        ph as u32,
+                        out,
+                    ));
+                }
+            }
+            out_rects
+        };
         let (width, texture_height) = (width * q / 4, texture.height as i64);
-        self.over_drawing.insert(*texture, bytes);
+        if !unchanged {
+            self.over_drawing.insert(*texture, bytes);
+        }
         let (quarters, gl) = (self.quarters as i64, self.gl);
         let up = move |length: i64| (length * quarters / 4) as i32;
         // the drawing upside down, the copy the right way up
         let rects = move |&(_, _, _, other_across, height, offset, from, to): &(glow::Framebuffer, glow::Texture, u64, i64, i64, i64, i64, i64)| -> Vec<[i32; 6]> {
-            let run = across.min(other_across);
-            let place = |at: i64| {
-                let (x, y) = ((at - offset) % other_across * 8, (at - offset) / other_across * 8);
-                [up(x), up(height - y - 8), up(at % across * 8), up(at / across * 8), up(run * 8), up(8)]
-            };
-            (from..to).step_by(run as usize).map(place).collect()
+            let mut out = Vec::new();
+            let mut at = from;
+            while at < to {
+                let src = at - offset;
+                let step = (to - at)
+                    .min(across - at % across)
+                    .min(other_across - src % other_across);
+                let (x, y) = (src % other_across * 8, src / other_across * 8);
+                out.push([up(x), up(height - y - 8), up(at % across * 8), up(at / across * 8), up(step * 8), up(8)]);
+                at += step;
+            }
+            out
         };
         self.worker.post_keeping(move || {
             #[cfg(feature = "vulkan")]
@@ -4827,8 +4885,8 @@ impl Gles {
                 for run in &runs {
                     done = done.and_then(|_| vk::scoped(|vk| vk.guard_flip_rects(run.1, copy, &rects(run))));
                 }
-                for (first, last, out) in &decoded {
-                    done = done.and_then(|_| vk::scoped(|vk| vk.guard_upload_to(copy, 0, 0, (0, *first, width, last - first), out)));
+                for (px0, py0, pw, ph, out) in &decoded {
+                    done = done.and_then(|_| vk::scoped(|vk| vk.guard_upload_to(copy, 0, 0, (*px0, *py0, *pw, *ph), out)));
                 }
                 if let Err(error) = done {
                     log::error!("Vulkan could not copy a texture's drawings, {error}");
@@ -4860,9 +4918,9 @@ impl Gles {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 if !decoded.is_empty() {
                     gl.bind_texture(glow::TEXTURE_2D, Some(copy));
-                    for (first, last, out) in &decoded {
+                    for (px0, py0, pw, ph, out) in &decoded {
                         rest(&gl);
-                        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, *first as i32, width as i32, (last - first) as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(out)));
+                        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, *px0 as i32, *py0 as i32, *pw as i32, *ph as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(out)));
                     }
                 }
             }
