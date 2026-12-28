@@ -5390,7 +5390,7 @@ impl Gles {
             .max_by_key(|(s, _)| (s.dirty.is_some(), s.height))
             .map(|(s, row)| (s.addr, (s.width, s.height), row, s.dirty_overlaps(t.output, output_len)))
         else {
-            return Ok(self.transfer_depth(memory, t)? || self.transfer_below_memory(memory, t)?);
+            return Ok(self.transfer_depth(memory, t)? || self.transfer_below_memory(memory, t)? || self.transfer_retiled(memory, t)?);
         };
         let input_end = addr as u64 + (input_size.0 * input_size.1 * input_kind.bytes()) as u64;
         let output_end = t.output as u64 + output_len as u64;
@@ -5627,6 +5627,58 @@ impl Gles {
     /// a display transfer whose input is part drawing, part rows nothing drew,
     /// as Fire Emblem Awakening and Metroid Samus Returns shrink their
     /// pictures: each goes through it on the GPU, into its part of the output.
+    fn transfer_retiled<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
+        let rows = t.copy.1 * t.scale.1;
+        if t.input_linear || t.column != 0 {
+            return Ok(false);
+        }
+        let texture = DrawnTexture { addr: t.input, width: t.input_width, height: rows, format: t.input_format };
+        let Some((pieces, apart)) = self.retiled_sources(&texture) else {
+            return Ok(false);
+        };
+        if !apart.is_empty() {
+            return Ok(false);
+        }
+        let input_len = (t.input_width * rows * Kind::Color(t.input_format).bytes()) as u64;
+        let output_len = (t.output_width * t.output_height * Kind::Color(t.output_format).bytes()) as u64;
+        if (t.input as u64) < t.output as u64 + output_len && (t.output as u64) < t.input as u64 + input_len {
+            return Ok(false);
+        }
+        let full_overwrite = t.copy == (t.output_width, t.output_height);
+        let source_overlaps_output = pieces
+            .iter()
+            .filter_map(|p| p.0)
+            .any(|i| self.surfaces[i].dirty_overlaps(t.output, output_len as u32));
+        if source_overlaps_output && !full_overwrite {
+            return Ok(false);
+        }
+        self.current()?;
+        for &(index, ..) in &pieces {
+            if let Some(index) = index {
+                self.ensure_uniform_surface(index, true)?;
+            }
+        }
+        let copy = self.copy_retiled(memory, &texture, pieces)?;
+        let copy_q = self.copies.get(&texture).map_or(self.quarters, |&(_, _, q)| q.0);
+        if source_overlaps_output {
+            self.before_fill(memory, t.output, output_len as u32, Kind::Color(t.output_format).bytes())?;
+        }
+        let target = self.surface_rows(memory, t.output, (t.output_width, t.output_height), Kind::Color(t.output_format), t.output_tiled, None)?;
+        self.ensure_uniform_surface(target, true)?;
+        let dst_q = (self.surfaces[target].qx, self.surfaces[target].qy);
+        let src_q = if (t.scale.0 * copy_q).is_multiple_of(dst_q.0)
+            && (t.scale.1 * copy_q).is_multiple_of(dst_q.1)
+            && t.scale.0 * copy_q >= dst_q.0
+            && t.scale.1 * copy_q >= dst_q.1
+        {
+            (copy_q, copy_q)
+        } else {
+            (self.quarters, self.quarters)
+        };
+        self.run_transfer(&Transfer { flip: !t.flip, ..t.clone() }, vec![(copy, rows, 0, 0, t.copy.1)], target, src_q)?;
+        Ok(true)
+    }
+
     fn transfer_below_memory<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
         if t.flip || t.input_linear || t.column != 0 {
             return Ok(false);
