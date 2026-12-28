@@ -683,10 +683,55 @@ fn analyze_shaders(vertex: &str, fragment: &str) -> ShaderGuard {
 }
 
 fn dead_light_word(ua: &[u32], ub: &[u32], n: usize, p: u32, q: u32, static_frag: bool) -> bool {
-    if !static_frag || ua.len() < 396 || ub.len() < 396 || !(108..396).contains(&n) || ua[65] != ub[65] {
+    if !static_frag || ua.len() < 396 || ub.len() < 396 || ua[65] != ub[65] || ua[65] == 0 {
         return false;
     }
-    if ua[65] == 0 {
+    // Compacted OptLight tail appended in v0.7.5 (words 440..568, meta 568..572).
+    if (440..568).contains(&n) {
+        if ua.len() < 572 || ub.len() < 572 || ua[568] != ub[568] || ua[570] != ub[570] || ua[571] != ub[571] {
+            return false;
+        }
+        let k = (n - 440) / 16;
+        let off = (n - 440) % 16;
+        if k >= ua[568] as usize {
+            return true;
+        }
+        if off >= 3 {
+            return false;
+        }
+        if !f32::from_bits(p).is_finite() || !f32::from_bits(q).is_finite() {
+            return false;
+        }
+        if (ua[75] & 1) != 0 || (ub[75] & 1) != 0 {
+            return false;
+        }
+        let opt_base = 440 + k * 16;
+        let is_dir = ((ua[570] >> k) & 1) != 0;
+        let no_spot = ((ua[571] >> (k * 4)) & 15) >= 8;
+        let no_dist = f32::from_bits(ua[opt_base + 6]) < 0.0 && f32::from_bits(ub[opt_base + 6]) < 0.0;
+        let diff_zero = (ua[opt_base + 12] & 0x3FFF_FFFF) == 0 && (ub[opt_base + 12] & 0x3FFF_FFFF) == 0;
+        let clamp_zero = ua[74] == 0 && ub[74] == 0;
+        let spec_zero = ua[opt_base + 14] == 0 && ub[opt_base + 14] == 0 && ua[opt_base + 15] == 0 && ub[opt_base + 15] == 0;
+        if !is_dir || !no_spot || !no_dist || !diff_zero || (!clamp_zero && !spec_zero) {
+            return false;
+        }
+        for i in 0..6 {
+            let lb = 76 + i * 4;
+            if ua[lb] != ub[lb] {
+                return false;
+            }
+            if ua[lb] != 0 {
+                if ua[lb + 1] != 2 || ub[lb + 1] != 2 {
+                    return false;
+                }
+                if !f32::from_bits(ua[lb + 3]).is_finite() || !f32::from_bits(ub[lb + 3]).is_finite() {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if !(108..396).contains(&n) {
         return false;
     }
     let slot = (n - 108) / 36;
