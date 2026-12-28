@@ -939,15 +939,12 @@ void main() {
 }
 "#;
 
-const LM19_ASSEMBLE_BOTTOM_FRAG: &str = r#"#version 450
+const LM19_ASSEMBLE_BOTTOM_FRAG: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
-layout(set = 0, binding = 2) uniform texture2D source;
-layout(set = 0, binding = 4) uniform sampler nearest;
-layout(push_constant) uniform Constants {
-    // x = mode (0=rgb8_128, 1=rgba8_128, 2=rgba8_256_tiled), y = dst_qx, z = dst_qy, w = src_qx | (src_qy << 16)
-    ivec4 params;
-};
+layout(binding = 2) uniform highp texture2D source;
+layout(binding = 4) uniform sampler nearest;
+uniform ivec4 params;
 layout(location = 0) out vec4 painted;
 void main() {
     ivec2 fp = ivec2(gl_FragCoord.xy);
@@ -959,11 +956,9 @@ void main() {
     ivec2 src_q = ivec2(params.w & 0xFFFF, params.w >> 16);
     int mode = params.x;
     if (mode == 0) {
-        uint start = uint(tile_idx) << 2u;
-        uint q_hi, q_lo;
-        umulExtended(start, 0xAAAAAAABu, q_hi, q_lo);
-        uint idx0 = q_hi >> 1u;
-        uint rem = start - idx0 * 3u;
+        uint ut = uint(tile_idx);
+        uint idx0 = ut + ((ut * 43691u) >> 17u);
+        uint rem = (ut << 2u) - idx0 * 3u;
         uint idx1 = idx0 + 1u;
         ivec2 p0 = ivec2(int(idx0 & 127u), 415 - int(idx0 >> 7u));
         ivec2 p1 = ivec2(int(idx1 & 127u), 415 - int(idx1 >> 7u));
@@ -4163,6 +4158,7 @@ void main() {{
             }
         };
         if !self.can_scissor_copy(prog) {
+            eprintln!("WARN: assemble_bottom_fast paint=None!");
             return Ok(false);
         }
         let sx = |x: i32| (x * dst_q.0 as i32) / 4;
@@ -4183,6 +4179,7 @@ void main() {{
                 tile = next;
             }
         }
+        crate::prof::event(|line| line.push_str("lm19a_fast ok=1"));
         Ok(true)
     }
 
