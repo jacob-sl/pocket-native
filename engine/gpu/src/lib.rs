@@ -1103,6 +1103,7 @@ impl Gpu {
                 output_format,
                 column: 0,
                 target_column: 0,
+                screen: shown_on,
             };
             let halfway = mid_top && self.mid_replay(memory, &transfer);
             let Some(hardware) = self.resources.hardware.as_mut() else { return };

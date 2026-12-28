@@ -588,7 +588,7 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, 
             for tex in [t, b] {
                 flush_clears(Some(tex));
             }
-            vk(|v| v.scanout_vop2([t, b], [slot.top_tex, slot.bot_tex], [slot.top_ext, slot.bot_ext], bgr))
+            super::super::vk::scoped(|v| v.guard_scanout_vop2([t, b], [slot.top_tex, slot.bot_tex], [slot.top_ext, slot.bot_ext], bgr))
                 .map(|read| read.map(|r| (slot, r, overlay)))
         });
         match result {

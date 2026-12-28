@@ -953,6 +953,7 @@ struct Texture {
     used: u64,
 }
 
+#[derive(Clone)]
 enum Attribute {
     Constant([f32; 4]),
     Array { offset: usize, ty: u32, count: u32, stride: u32 },
@@ -968,6 +969,7 @@ impl PartialEq for Attribute {
     }
 }
 
+#[derive(Clone)]
 enum Attributes {
     Packed { bytes: Vec<u8>, stride: usize },
     Fetched { bytes: Vec<u8>, slots: Vec<Attribute> },
@@ -1240,11 +1242,13 @@ static BYTES: Pool<u8> = Pool::new(&BYTES_HELD);
 static ARRAYS: Pool<Arc<[u8]>> = Pool::new(&ARRAYS_HELD);
 static SLOTS: Pool<(usize, Attribute)> = Pool::new(&SLOTS_HELD);
 
+#[derive(Clone)]
 enum Submit {
     Triangles { viewport: [i32; 4], vertices: Vec<u8>, count: i32 },
     Shaded { viewport: [i32; 4], cull: u32, uniforms: Arc<[u32]>, uniforms_hash: u64, attributes: Attributes, indices: Vec<u8>, count: i32, range: (u32, u32), resident_indices: Option<Arc<[u8]>> },
 }
 
+#[derive(Clone)]
 struct DrawJob {
     /// a heavy mesh's key and the picture, for occlusion culling.
     occlusion: Option<(u64, u64)>,
@@ -2338,8 +2342,8 @@ unsafe fn plane_later(gl: &glow::Context, texture: glow::Texture) -> Option<(vk:
             Planes::open().inspect(|_| log::info!("Vulkan's screens shown from display buffers")).map_err(|error| log::info!("no display buffers for Vulkan's screens: {error}"))
         });
         let shared = open.as_mut().ok().filter(|shared| !shared.failed)?;
-        let drawn = vk(|vk| vk.extent(texture)).and_then(|extent| shared.free(gl, extent)).and_then(|index| {
-            let read = vk(|vk| vk.draw_plane(texture, shared.made[index].drawn))?;
+        let drawn = vk::scoped(|vk| vk.extent(texture)).and_then(|extent| shared.free(gl, extent)).and_then(|index| {
+            let read = vk::scoped(|vk| vk.guard_draw_plane(texture, shared.made[index].drawn))?;
             shared.made[index].held = true;
             Ok((read, index))
         });
@@ -2825,7 +2829,7 @@ unsafe fn delete_framebuffer(gl: &glow::Context, framebuffer: glow::Framebuffer)
 fn flush_clears(only: Option<glow::Texture>) {
     #[cfg(feature = "vulkan")]
     if vulkan() {
-        vk(|vk| vk.apply_clears(only));
+        vk::scoped(|vk| vk.guard_apply_clears(only));
         return;
     }
     let Some(gl) = GL_CONTEXT.get() else { return };
@@ -4821,10 +4825,10 @@ impl Gles {
             if vulkan() {
                 let mut done = Ok(());
                 for run in &runs {
-                    done = done.and_then(|_| vk(|vk| vk.flip_rects(run.1, copy, &rects(run))));
+                    done = done.and_then(|_| vk::scoped(|vk| vk.guard_flip_rects(run.1, copy, &rects(run))));
                 }
                 for (first, last, out) in &decoded {
-                    done = done.and_then(|_| vk(|vk| vk.upload_to(copy, 0, 0, (0, *first, width, last - first), out)));
+                    done = done.and_then(|_| vk::scoped(|vk| vk.guard_upload_to(copy, 0, 0, (0, *first, width, last - first), out)));
                 }
                 if let Err(error) = done {
                     log::error!("Vulkan could not copy a texture's drawings, {error}");
@@ -5052,6 +5056,7 @@ impl Gles {
             output_format: format,
             column,
             target_column: 0,
+            screen: None,
         };
         self.display_transfer_on_gpu(memory, &transfer)
     }
@@ -5160,6 +5165,7 @@ impl Gles {
             output_format: format,
             column,
             target_column: offset % stride / bpp,
+            screen: None,
         };
         let src_q = (self.surfaces[source].qx, self.surfaces[source].qy);
         let source = (self.surfaces[source].texture, height, row, offset / stride, lines);
@@ -5535,6 +5541,7 @@ impl Gles {
         let up_sy = move |length: u32| length * src_q.1 / 4;
         let up_dx = move |length: u32| length * dst_q.0 / 4;
         let up_dy = move |length: u32| length * dst_q.1 / 4;
+        let single_part = parts.len() == 1;
         self.worker.post_keeping(move || {
             for (source, source_height, source_row, target_row, count) in parts {
                 if count == 0 {
@@ -5557,9 +5564,17 @@ impl Gles {
                 ];
                 #[cfg(feature = "vulkan")]
                 if vulkan() {
-                    let values: Vec<(&str, &[i32])> = pairs.iter().map(|(name, pair)| (*name, &pair[..])).chain(values.iter().map(|(name, value)| (*name, std::slice::from_ref(value)))).collect();
+                    let owned_values: Vec<(&'static str, Vec<i32>)> = pairs.iter().map(|&(name, pair)| (name, pair.to_vec())).chain(values.iter().map(|&(name, value)| (name, vec![value]))).collect();
                     let groups = (up_dx(t.copy.0).div_ceil(8), up_dy(count).div_ceil(8));
-                    if let Err(error) = vk(|vk| vk.dispatch(program, [source, target_texture], &values, groups, area)) {
+                    let res = vk::scoped(|vk| {
+                        let handled = vk.guard_transfer_op(program, [source, target_texture], &owned_values, groups, area, t.screen, single_part, t.output)?;
+                        if handled {
+                            return Ok(());
+                        }
+                        let refs: Vec<(&str, &[i32])> = owned_values.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                        vk.dispatch(program, [source, target_texture], &refs, groups, area)
+                    });
+                    if let Err(error) = res {
                         log::error!("Vulkan could not run a display transfer, {error}");
                     }
                     continue;
@@ -5600,7 +5615,9 @@ impl Gles {
         target.drew((0, t_height));
         target.screen_batch += 1;
         // a screen's goes to the GPU with the panel's picture
-        if !vulkan() || t.output_tiled {
+        static GUARD_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let defer_guard = vulkan() && t.output_tiled && *GUARD_ON.get_or_init(|| std::env::var_os("YW_GUARD").is_some());
+        if (!vulkan() || t.output_tiled) && !defer_guard {
             self.send_batch();
         }
         self.batch_over();
@@ -6690,7 +6707,7 @@ impl Gles {
         if let Some(pixel) = cleared.clone() {
             self.worker.post_keeping(move || {
                 #[cfg(feature = "vulkan")]
-                vk(|vk| vk.clear(texture, kind, &pixel));
+                vk::scoped(|vk| vk.guard_clear(texture, kind, &pixel));
                 let _ = &pixel;
             });
         }
@@ -7212,7 +7229,7 @@ impl Gles {
             #[cfg(feature = "vulkan")]
             if vulkan() {
                 let _ = (deferred, framebuffer);
-                vk(|vk| vk.clear(texture, kind, &pixel));
+                vk::scoped(|vk| vk.guard_clear(texture, kind, &pixel));
                 return;
             }
             local(|local| {
@@ -7504,7 +7521,7 @@ impl Gles {
         #[cfg(feature = "vulkan")]
         if vulkan() {
             self.worker.post_keeping(|| {
-                if let Err(error) = vk(|vk| vk.send()) {
+                if let Err(error) = vk::scoped(|vk| vk.guard_send()) {
                     log::error!("Vulkan could not send a batch, {error}");
                 }
             });
@@ -7755,7 +7772,7 @@ impl Gles {
             #[cfg(all(feature = "vulkan", target_os = "linux"))]
             if vulkan() && crate::prof::vop2_scanout() {
                 if let Some((slot, read, overlay)) = display::scan::prepare(&parts) {
-                    if let Err(e) = vk(|v| v.send()) {
+                    if let Err(e) = vk::scoped(|v| v.guard_send()) {
                         log::error!("VOP2 scanout submit failed: {e}");
                         presenting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         waiter.unpark();
@@ -7790,7 +7807,7 @@ impl Gles {
                         Some(mirror) => *texture = mirror,
                         None => match unsafe { plane_later(&gl, *texture) } {
                             Some((read, plane)) => reads.push((_index, read, Some(plane))),
-                            None => match vk(|vk| vk.read_later(*texture)) {
+                            None => match vk::scoped(|vk| vk.guard_read_later(*texture)) {
                                 Ok(read) => reads.push((_index, read, None)),
                                 Err(error) => log::error!("Vulkan could not show a screen, {error}"),
                             },
@@ -7801,7 +7818,7 @@ impl Gles {
             sim_present(&gl);
             #[cfg(feature = "vulkan")]
             if !reads.is_empty() || late_done().is_some() {
-                if let Err(error) = vk(|vk| vk.send()) {
+                if let Err(error) = vk::scoped(|vk| vk.guard_send()) {
                     log::error!("Vulkan could not send its work, {error}");
                 }
                 LATE.with_borrow_mut(|late| late.push_back(Late { #[cfg(target_os = "linux")] direct: None, picture, parts, reads, frames, presenting, waiter }));
@@ -9286,7 +9303,7 @@ impl Gles {
             #[cfg(feature = "vulkan")]
             if vulkan() {
                 for &(.., (width, height), from, to) in &copies {
-                    if let Err(error) = vk(|vk| vk.copy_rects(from, to, &[[0, 0, 0, 0, width, height]])) {
+                    if let Err(error) = vk::scoped(|vk| vk.edge_guard(from, to, [0, 0, 0, 0, width, height])) {
                         log::error!("Vulkan could not copy an eye over the other, {error}");
                     }
                 }
@@ -9986,7 +10003,7 @@ mod tests {
         // and with a game that only shows a screen, frame after frame
         let format = ColorFormat::Rgba8;
         let mut memory = Flat(vec![0; 0x2_0000]);
-        let shown = Transfer { input: 0x1000, output: 0x1_0000, input_width: 32, input_height: 48, output_width: 32, output_height: 48, copy: (32, 48), scale: (1, 1), flip: false, input_linear: false, output_tiled: false, input_format: format, output_format: format, column: 0, target_column: 0 };
+        let shown = Transfer { input: 0x1000, output: 0x1_0000, input_width: 32, input_height: 48, output_width: 32, output_height: 48, copy: (32, 48), scale: (1, 1), flip: false, input_linear: false, output_tiled: false, input_format: format, output_format: format, column: 0, target_column: 0, screen: None };
         for picture in 0..50u8 {
             gles.texture(&bound(vec![[picture; 4]; 64].into(), Arc::new(()))).unwrap();
             let drawing = gles.surface_rows(&mut memory, 0x1000, (32, 48), Kind::Color(format), true, None).unwrap();
@@ -10999,6 +11016,7 @@ mod tests {
             output_format: format,
             column: 0,
             target_column: 0,
+            screen: None,
         };
         let mut expected = vec![0u8; (out_width * out_height * 4) as usize];
         for y in 0..out_height {
@@ -11058,6 +11076,7 @@ mod tests {
                 output_format: format,
                 column: 0,
                 target_column: 0,
+                screen: None,
             };
             let mut expected = vec![0u8; (width * height * 4) as usize];
             for y in 0..height {
@@ -11109,7 +11128,7 @@ mod tests {
                 gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&data)));
             });
             let copy = ((width - column) / scale.0 / 8 * 8, 24);
-            let transfer = Transfer { input, output, input_width: width, input_height: height, output_width: copy.0, output_height: copy.1, copy, scale, flip, input_linear: false, output_tiled: false, input_format: from, output_format: to, column, target_column: 0 };
+            let transfer = Transfer { input, output, input_width: width, input_height: height, output_width: copy.0, output_height: copy.1, copy, scale, flip, input_linear: false, output_tiled: false, input_format: from, output_format: to, column, target_column: 0, screen: None };
             assert!(gles.display_transfer(&mut memory, &transfer).unwrap());
             let target = gles.surfaces.iter().position(|s| s.addr == output && s.kind == Kind::Color(to)).unwrap();
             let framebuffer = gles.framebuffer(Some(target), None).unwrap();
@@ -11177,6 +11196,7 @@ mod tests {
                 output_format: ColorFormat::Rgba8,
                 column: 0,
                 target_column: 0,
+                screen: None,
             };
             assert!(gles.display_transfer(&mut memory, &transfer).unwrap(), "flip {flip}");
             assert!(gles.surfaces.iter().any(|s| s.kind == Kind::Depth(4) && s.dirty.is_some()), "the depth buffer wasn't read back");

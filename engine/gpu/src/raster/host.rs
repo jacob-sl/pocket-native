@@ -124,4 +124,5 @@ pub(crate) struct Transfer {
     pub(crate) column: u32,
     /// and the output pixels left of what it writes of each row.
     pub(crate) target_column: u32,
+    pub(crate) screen: Option<usize>,
 }

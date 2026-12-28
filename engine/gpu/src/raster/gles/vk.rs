@@ -121,6 +121,7 @@ struct Target {
 }
 
 struct Program {
+    guard: ShaderGuard,
     vertex: vk::ShaderModule,
     fragment: vk::ShaderModule,
     stages: [u64; 2],
@@ -736,6 +737,9 @@ pub(super) struct VkExec {
     passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
     /// the same passes starting with the colour or depth cleared
     resident: VkResident,
+    guarding: bool,
+    fault: bool,
+    guard: Guard,
     /// render passes by their base, the load op of color and depth (0 load, 1
     /// clear, 2 don't care) and whether depth is only read.
     clearing: HashMap<(vk::RenderPass, [u8; 2], u8), vk::RenderPass>,
@@ -1669,8 +1673,10 @@ pub(super) fn warmers() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(cores.get().min(4), 6))
 }
 
-/// everything but draws, after the draws held back.
-pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
+include!("guard.rs");
+
+/// runs a closure with VkExec without cancelling an active YW_GUARD hold.
+pub(super) fn scoped<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
     VK.with(|vk| {
         let mut vk = vk.borrow_mut();
         let vk = vk.as_mut().expect("the Vulkan executor, on the GL thread");
@@ -1678,6 +1684,18 @@ pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
             log::error!("Vulkan could not draw what it held back, {error}");
         }
         f(vk)
+    })
+}
+
+/// everything but draws, after the draws held back.
+#[track_caller]
+pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
+    let caller = std::panic::Location::caller();
+    scoped(|v| {
+        if v.guarding {
+            v.cancel_guard_at(caller);
+        }
+        f(v)
     })
 }
 
@@ -1728,7 +1746,7 @@ pub(super) fn read_back<R>(read: Read, seen: impl FnOnce(&[u8], (u32, u32)) -> R
 }
 
 pub(super) fn draw(job: DrawJob) -> Result<(), String> {
-    VK.with(|vk| vk.borrow_mut().as_mut().expect("the Vulkan executor, on the GL thread").draw(job))
+    VK.with(|vk| vk.borrow_mut().as_mut().expect("the Vulkan executor, on the GL thread").guard_draw(job))
 }
 
 pub(super) fn start() -> Result<(), String> {
@@ -1810,6 +1828,9 @@ impl VkExec {
             no_tight_area: std::collections::HashSet::new(),
             no_depth_ro: std::collections::HashSet::new(),
             resident: VkResident::new(),
+            guarding: std::env::var_os("YW_GUARD").is_some(),
+            fault: std::env::var_os("YW_FAULT").is_some(),
+            guard: Guard::default(),
             held: Vec::new(),
             held_targets: Vec::new(),
             held_sources: Vec::new(),
@@ -3470,6 +3491,10 @@ void main() {
     }
 
     pub(super) fn purge_resident(&mut self) {
+        self.guard.bone_cache.clear();
+        self.guard.effective_tables = None;
+        self.guard.reset_rec();
+        self.guard.last = None;
         self.drain_free_backings();
         self.resident.purge(&mut self.recorder);
         self.partner_depth.clear();
@@ -3513,6 +3538,7 @@ void main() {
     }
 
     pub(super) fn delete_program(&mut self, program: glow::Program) {
+        self.guard.bone_cache.clear();
         if let Some(program) = self.programs.remove(&program.0) {
             let serial = self.recorder.serial;
             for (_, pipeline) in program.pipelines {
@@ -3531,12 +3557,17 @@ void main() {
     }
 
     pub(super) fn build_program_at(&mut self, id: glow::Program, vertex: &str, fragment: &str) -> Result<(), String> {
+        let guard = if self.guarding {
+            analyze_shaders(vertex, fragment)
+        } else {
+            ShaderGuard { direct_used: [false; 96], indirect: IndirectGuard::Unsafe, word31: Word31Guard::Unsafe, signed_zero_456: false, static_frag: false }
+        };
         let inputs = inputs_of(vertex);
         let [first, second] = stages(vertex, fragment);
         let vertex = self.module((first.0, first.1, &first.2))?;
         let fragment = self.module((second.0, second.1, &second.2)).inspect_err(|_| self.let_go(first.0))?;
         let stages = [first.0, second.0];
-        self.programs.insert(id.0, Program { vertex, fragment, stages, inputs, pipelines: Default::default(), name: None });
+        self.programs.insert(id.0, Program { guard, vertex, fragment, stages, inputs, pipelines: Default::default(), name: None });
         Ok(())
     }
 
