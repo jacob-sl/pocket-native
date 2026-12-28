@@ -1251,7 +1251,13 @@ impl VkExec {
 
     pub(super) fn guard_apply_clears(&mut self, only: Option<glow::Texture>) {
         if self.guard_active() {
-            self.cancel_guard_if_held("apply_clears");
+            let has_pending = match only {
+                Some(o) => self.clears.iter().any(|(t, ..)| *t == o.0),
+                None => !self.clears.is_empty(),
+            };
+            if has_pending {
+                self.cancel_guard_if_held("apply_clears");
+            }
         }
         self.apply_clears(only);
     }
