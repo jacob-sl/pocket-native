@@ -678,7 +678,7 @@ fn analyze_vertex_shader(vertex: &str) -> ShaderGuard {
 
 fn analyze_shaders(vertex: &str, fragment: &str) -> ShaderGuard {
     let mut sg = analyze_vertex_shader(vertex);
-    sg.static_frag = fragment.contains("#define WITH_DYNAMIC 0");
+    sg.static_frag = fragment.contains("#define WITH_DYNAMIC 0") || fragment.contains("const uint DYNAMIC = 0u;");
     sg
 }
 
@@ -1717,7 +1717,8 @@ void run() {
     output0 = temp7 + at1;
 }
 "#;
-        let sg = analyze_vertex_shader(vs);
+        let sg = analyze_shaders(vs, "layout(constant_id = 29) const uint DYNAMIC = 0u;\n");
+        assert!(sg.static_frag, "expected static_frag=true for v0.7.5 fragment shader");
         assert!(matches!(sg.indirect, IndirectGuard::Checked(_)), "expected Checked indirect, got {:?}", sg.indirect);
         assert_eq!(sg.word31, Word31Guard::ZeroWhen(vec![72, 73, 74, 75]), "expected ZeroWhen([72..76]), got {:?}", sg.word31);
     }
