@@ -126,8 +126,14 @@ fn written_comps(lhs: &str, temp: &str) -> Option<(bool, Vec<char>)> {
         return Some((true, Vec::new()));
     }
     let comp = lhs.strip_prefix(temp)?.strip_prefix('.')?;
-    if comp.len() == 1 && matches!(comp, "x" | "y" | "z" | "w") {
-        Some((false, vec![comp.chars().next().unwrap()]))
+    if !comp.is_empty() && comp.len() <= 4 && comp.chars().all(|c| matches!(c, 'x' | 'y' | 'z' | 'w')) {
+        let mut chars: Vec<char> = Vec::with_capacity(comp.len());
+        for c in comp.chars() {
+            if !chars.contains(&c) {
+                chars.push(c);
+            }
+        }
+        Some((chars.len() == 4, chars))
     } else {
         None
     }
@@ -274,10 +280,17 @@ fn analyze_vertex_shader(vertex: &str) -> ShaderGuard {
     for line in run_body.lines().map(str::trim) {
         if let Some(rest) = line.strip_prefix("vec4 ") {
             if let Some((lhs, rhs)) = rest.strip_suffix(';').and_then(|s| s.split_once('=')) {
-                if let Some(slot_str) = rhs.trim().strip_prefix("in_") {
-                    if let Ok(slot) = slot_str.trim().parse::<usize>() {
-                        vmap.insert(lhs.trim().to_owned(), slot);
-                    }
+                let rhs = rhs.trim();
+                let slot = rhs
+                    .strip_prefix("in_")
+                    .and_then(|t| t.trim().parse::<usize>().ok())
+                    .or_else(|| {
+                        rhs.strip_prefix("inputs[base + ")
+                            .and_then(|t| t.strip_suffix("u]"))
+                            .and_then(|t| t.trim().parse::<usize>().ok())
+                    });
+                if let Some(slot) = slot {
+                    vmap.insert(lhs.trim().to_owned(), slot);
                 }
             }
         }
@@ -560,9 +573,9 @@ fn analyze_vertex_shader(vertex: &str) -> ShaderGuard {
                 }
                 if let Some(bmul) = blocks.get(next_i) {
                     let mul_info: Option<(&str, &str, bool, Vec<char>)> = if bmul.len() == 1 {
-                        parse_inline_mul(bmul[0]).and_then(|(lhs, arhs, brhs)| {
-                            let (all, comps) = written_comps(lhs, &temp)?;
-                            Some((arhs, brhs, all, comps))
+                        parse_inline_mul(bmul[0]).map(|(lhs, arhs, brhs)| {
+                            let (all, comps) = written_comps(lhs, &temp).unwrap_or((false, Vec::new()));
+                            (arhs, brhs, all, comps)
                         })
                     } else if bmul.len() >= 3 {
                         if let (Some(("vec4 a", arhs)), Some(("vec4 b", brhs))) = (parse_assign(bmul[0]), parse_assign(bmul[1])) {
@@ -1668,24 +1681,24 @@ mod guard_v075_tests {
     fn analyzes_v075_inline_vertex_glsl_for_w31_and_indirect() {
         let vs = r#"
 void run() {
-    vec4 v0 = in_0;
-    vec4 v1 = in_1;
-    vec4 r0 = vec4(0.0);
-    vec4 r1 = vec4(0.0);
-    r1.x = (multiply4(floats[10].xxxx, v1.xxxx)).x;
+    vec4 v4 = inputs[base + 4u];
+    vec4 v8 = inputs[base + 8u];
+    vec4 temp5 = vec4(0.0);
+    vec4 temp7 = vec4(0.0);
     {
-        vec4 a = r1.xxxx;
+        vec4 a = v8.xxxx;
         address.x = to_int(a.x);
     }
-    r0 = uniform_at(16 + address.x);
-    r0.w = (floats[7].wwww).w;
-    r0.w = (-floats[8].xxxx + r0.wwww).w;
-    r0.w = (multiply4(floats[9].xxxx, r0.wwww)).w;
-    o0 = r0;
+    vec4 at1 = uniform_at(19 + address.x);
+    temp5 = floats[7].wwww;
+    temp5.xz = (-floats[92].zzzz + temp5.xzzz).xz;
+    temp7 = multiply4(floats[18], temp5);
+    temp5 = v4;
+    output0 = temp7 + at1;
 }
 "#;
         let sg = analyze_vertex_shader(vs);
         assert!(matches!(sg.indirect, IndirectGuard::Checked(_)), "expected Checked indirect, got {:?}", sg.indirect);
-        assert_eq!(sg.word31, Word31Guard::ZeroWhen(vec![36]), "expected ZeroWhen([36]), got {:?}", sg.word31);
+        assert_eq!(sg.word31, Word31Guard::ZeroWhen(vec![72, 73, 74, 75]), "expected ZeroWhen([72..76]), got {:?}", sg.word31);
     }
 }
