@@ -247,11 +247,31 @@ fn split_top_comma(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn split_top_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0usize;
+    let bytes = s.as_bytes();
+    let opb = op.as_bytes();
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && bytes[i..].starts_with(opb) => {
+                return Some((s[..i].trim(), s[i + op.len()..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_inline_mul(line: &str) -> Option<(&str, &str, &str)> {
     let (lhs, rhs) = parse_assign(line)?;
     let inner = unwrap_inline_expr(rhs);
-    let args = inner.strip_prefix("multiply4(")?.strip_suffix(')')?;
-    let (a, b) = split_top_comma(args)?;
+    if let Some(args) = inner.strip_prefix("multiply4(").and_then(|r| r.strip_suffix(')')) {
+        let (a, b) = split_top_comma(args)?;
+        return Some((lhs, a, b));
+    }
+    let (a, b) = split_top_op(inner, " * ")?;
     Some((lhs, a, b))
 }
 
@@ -643,7 +663,7 @@ fn analyze_vertex_shader(vertex: &str) -> ShaderGuard {
             .iter()
             .filter(|b| b.iter().any(|l| l.contains("floats[4]") || l.contains("floats[5]") || l.contains("floats[6]")))
             .all(|b| {
-                b.iter().any(|l| l.contains("dot4(") || l.contains("dot3(") || l.contains("multiply4("))
+                b.iter().any(|l| l.contains("dot4(") || l.contains("dot3(") || l.contains("multiply4(") || l.contains(" * "))
                     && !b.iter().any(|l| l.contains("to_int") || l.contains('/') || l.contains("floatBitsToInt"))
             });
 
@@ -1692,7 +1712,7 @@ void run() {
     vec4 at1 = uniform_at(19 + address.x);
     temp5 = floats[7].wwww;
     temp5.xz = (-floats[92].zzzz + temp5.xzzz).xz;
-    temp7 = multiply4(floats[18], temp5);
+    temp7 = (floats[18] * temp5);
     temp5 = v4;
     output0 = temp7 + at1;
 }
