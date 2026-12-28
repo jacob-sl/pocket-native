@@ -2767,6 +2767,11 @@ void main() {
         Ok(true)
     }
 
+    /// Only the paint path honors an X scissor. Compute starts at X=0.
+    pub(super) fn can_scissor_copy(&self, program: glow::Program) -> bool {
+        self.device.push.is_some() && self.computes.get(program.0).is_some_and(|c| c.paint.is_some())
+    }
+
     /// a compute shader run over groups, reading images[0] and writing area,
     /// x, y, width and height, of images[1].
     pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32), area: [i32; 4]) -> Result<(), String> {
