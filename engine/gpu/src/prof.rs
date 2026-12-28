@@ -31,6 +31,25 @@ pub fn lm17_bits() -> u32 {
 #[inline] pub fn lm17a() -> bool { (lm17_bits() & 1) != 0 }
 #[inline] pub fn lm17b() -> bool { (lm17_bits() & 2) != 0 }
 #[inline] pub fn lm17c() -> bool { (lm17_bits() & 4) != 0 }
+
+// Live-toggleable Exp 19 bits: bit0=19A (fast 1-pass assemble_bottom), bit1=19B (posonly VS + no-FS depth pass).
+static LM19_OVERRIDE: AtomicU32 = AtomicU32::new(u32::MAX);
+fn lm19_env_bits() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let a = (std::env::var("ZAKURO_LM19A").as_deref() == Ok("1")) as u32;
+        let b = (std::env::var("ZAKURO_LM19B").as_deref() == Ok("1")) as u32;
+        let all = (std::env::var("ZAKURO_LM19").as_deref() == Ok("1")) as u32;
+        if all != 0 { 3 } else { a | (b << 1) }
+    })
+}
+#[inline]
+pub fn lm19_bits() -> u32 {
+    let ov = LM19_OVERRIDE.load(Ordering::Acquire);
+    if ov != u32::MAX { ov } else { lm19_env_bits() }
+}
+#[inline] pub fn lm19a() -> bool { (lm19_bits() & 1) != 0 }
+#[inline] pub fn lm19b() -> bool { (lm19_bits() & 2) != 0 }
 static LM12_RUNS: AtomicU64 = AtomicU64::new(0);
 static LM12_DRAWS: AtomicU64 = AtomicU64::new(0);
 static LM14_SH_DRAWS: AtomicU64 = AtomicU64::new(0);
@@ -157,7 +176,11 @@ pub fn tick() {
         Some("lm17bc") => { LM17_OVERRIDE.store(6, Ordering::Release); 22 }
         Some("lm17all") => { LM17_OVERRIDE.store(7, Ordering::Release); 23 }
         Some("lm17off") => { LM17_OVERRIDE.store(0, Ordering::Release); 0 }
-        _ => { LM17_OVERRIDE.store(u32::MAX, Ordering::Release); 0 }
+        Some("lm19off") => { LM19_OVERRIDE.store(0, Ordering::Release); 30 }
+        Some("lm19a") => { LM19_OVERRIDE.store(1, Ordering::Release); 31 }
+        Some("lm19b") => { LM19_OVERRIDE.store(2, Ordering::Release); 32 }
+        Some("lm19all") => { LM19_OVERRIDE.store(3, Ordering::Release); 33 }
+        _ => { LM17_OVERRIDE.store(u32::MAX, Ordering::Release); LM19_OVERRIDE.store(u32::MAX, Ordering::Release); 0 }
     };
     LM12_RUNS.store(0, Ordering::Relaxed);
     LM12_DRAWS.store(0, Ordering::Relaxed);
@@ -167,7 +190,7 @@ pub fn tick() {
     LM14_SH_CAS.store(0, Ordering::Relaxed);
     MODE.store(mode, Ordering::Release);
     let mut lines = Vec::with_capacity(8192);
-    lines.push(format!("0 start t_us={now} dur_ms={dur_ms} mode={mode} lm17={} quarters={}", lm17_bits(), crate::quarters()));
+    lines.push(format!("0 start t_us={now} dur_ms={dur_ms} mode={mode} lm17={} lm19={} quarters={}", lm17_bits(), lm19_bits(), crate::quarters()));
     append_fdinfo(&mut lines, 0);
     if let Ok(mut guard) = STATE.lock() {
         *guard = Some(State { out_path, start_us: now, lines });

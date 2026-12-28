@@ -1054,7 +1054,7 @@ impl Device {
         unsafe { self.device.create_framebuffer(&info, None) }.map_err(vk_error("create a framebuffer"))
     }
 
-    pub(crate) fn pipeline(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription], [u8; 16])) -> Result<vk::Pipeline, String> {
+    pub(crate) fn pipeline(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: Option<vk::ShaderModule>, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription], [u8; 16])) -> Result<vk::Pipeline, String> {
         if self.dynamic.is_none() {
             return Err("the driver has no extended dynamic state".into());
         }
@@ -1063,10 +1063,11 @@ impl Device {
         // none of it where the shaders read none: drivers go by it when they
         // look for a shader compiled before
         let special = if self.caps.scaled { vk::SpecializationInfo::default() } else { vk::SpecializationInfo::default().map_entries(&entries).data(&kinds) };
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main").specialization_info(&special),
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(c"main"),
-        ];
+        let mut stages_vec = Vec::with_capacity(2);
+        stages_vec.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main").specialization_info(&special));
+        if let Some(frag_mod) = fragment {
+            stages_vec.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(frag_mod).name(c"main"));
+        }
         let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(inputs.0).vertex_attribute_descriptions(inputs.1);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let mut clip = vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(true);
@@ -1118,11 +1119,12 @@ impl Device {
             states.push(vk::DynamicState::COLOR_WRITE_MASK_EXT);
         }
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-        if self.caps.pipeline_library {
-            return self.linked(cache, layout, pass, &stages, (&input, &assembly, &viewport, &raster, &multisample, &depth, &blend, &dynamic));
+        if self.caps.pipeline_library && stages_vec.len() == 2 {
+            let pair = [stages_vec[0], stages_vec[1]];
+            return self.linked(cache, layout, pass, &pair, (&input, &assembly, &viewport, &raster, &multisample, &depth, &blend, &dynamic));
         }
         let info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
+            .stages(&stages_vec)
             .vertex_input_state(&input)
             .input_assembly_state(&assembly)
             .viewport_state(&viewport)

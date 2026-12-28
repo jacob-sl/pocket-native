@@ -6882,6 +6882,16 @@ impl Gles {
     /// round trip. Only a painted dispatch clips X to the supplied area.
     #[cfg(feature = "vulkan")]
     fn assemble_bottom(&mut self, index: usize, wide: usize, linear: usize, rgb: usize) -> Result<bool, String> {
+        if crate::prof::lm19a() {
+            let dst = self.surfaces[index].texture;
+            let dst_q = (self.surfaces[index].qx, self.surfaces[index].qy);
+            let s_rgb = (self.surfaces[rgb].texture, (self.surfaces[rgb].qx, self.surfaces[rgb].qy), 0, 0, 624);
+            let s_lin = (self.surfaces[linear].texture, (self.surfaces[linear].qx, self.surfaces[linear].qy), 1, 624, 832);
+            let s_wide = (self.surfaces[wide].texture, (self.surfaces[wide].qx, self.surfaces[wide].qy), 2, 832, 1200);
+            if vk(|vk| vk.assemble_bottom_fast(dst, dst_q, [s_rgb, s_lin, s_wide]))? {
+                return Ok(true);
+            }
+        }
         let program = match self.reinterpreter {
             Some(program) => program,
             None => {
@@ -9608,7 +9618,7 @@ mod tests {
         let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
         let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
         let (bindings, attributes) = vulkan::triangles_input();
-        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false, dyn_blend: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
+        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, Some(fragment_module), Baked { blend: None, color_mask: 0xF, depth_only: false, dyn_blend: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
         let fill = |bytes: &[u8], usage| {
             let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };

@@ -730,7 +730,9 @@ pub(super) struct VkExec {
     programs: HashMap<NonZeroU32, Program>,
     fresh_uploads: HashSet<NonZeroU32>,
     /// a stage's module and the programs using it, by its source
-    modules: HashMap<u64, (vk::ShaderModule, u32)>,
+    modules: HashMap<u64, (vk::ShaderModule, Option<vk::ShaderModule>, u32)>,
+    depth_pipelines: rustc_hash::FxHashMap<(u64, vk::RenderPass, [u8; 16], bool), vk::Pipeline>,
+    assemble_bottom_prog: Option<glow::Program>,
     passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
     /// the same passes starting with the colour or depth cleared
     resident: VkResident,
@@ -846,6 +848,149 @@ struct ShadowD32Active {
     extent: (u32, u32),
     clear_px: Option<[u8; 4]>,
 }
+
+/// Strip OpStore instructions writing to Location-decorated Output variables
+/// (varyings) from a vertex SPIR-V module, keeping BuiltIn gl_Position intact.
+/// Lets PanVK/Bifrost DCE all varying math, attribute loads, and ST_CVT stores.
+fn strip_vertex_varyings(words: &[u32]) -> Vec<u32> {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return words.to_vec();
+    }
+    const OP_DECORATE: u32 = 71;
+    const OP_VARIABLE: u32 = 59;
+    const OP_STORE: u32 = 62;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const DEC_LOCATION: u32 = 30;
+    const STORAGE_OUTPUT: u32 = 3;
+
+    let mut loc_vars = rustc_hash::FxHashSet::default();
+    let mut i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if wc == 0 || i + wc > words.len() {
+            return words.to_vec();
+        }
+        if op == OP_DECORATE && wc >= 3 && words[i + 2] == DEC_LOCATION {
+            loc_vars.insert(words[i + 1]);
+        }
+        i += wc;
+    }
+    let mut derived = rustc_hash::FxHashSet::default();
+    i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if op == OP_VARIABLE && wc >= 4 && words[i + 3] == STORAGE_OUTPUT && loc_vars.contains(&words[i + 2]) {
+            derived.insert(words[i + 2]);
+        }
+        i += wc;
+    }
+    if derived.is_empty() {
+        return words.to_vec();
+    }
+    loop {
+        let mut changed = false;
+        i = 5;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xFFFF;
+            if (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN)
+                && wc >= 4
+                && derived.contains(&words[i + 3])
+                && derived.insert(words[i + 2])
+            {
+                changed = true;
+            }
+            i += wc;
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[..5]);
+    i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if !(op == OP_STORE && wc >= 2 && derived.contains(&words[i + 1])) {
+            out.extend_from_slice(&words[i..i + wc]);
+        }
+        i += wc;
+    }
+    out
+}
+
+/// Fast 1-pass direct fragment reinterpreter for Luigi's Mansion bottom screen
+/// 0x1f000000 (240x320 tiled RGBA8) from the 3 live scaled alias textures:
+///   mode 0: 128x416 linear RGB8  (tiles 0..624)   — exact Barrett /3, 2 fetches
+///   mode 1: 128x416 linear RGBA8 (tiles 624..832) — 1 direct fetch, pure bit-shifts
+///   mode 2: 256x416 tiled  RGBA8 (tiles 832..1200)— 1 direct fetch, pure bit-shifts
+const LM19_ASSEMBLE_BOTTOM_COMPUTE: &str = r#"#version 310 es
+precision highp int;
+layout(local_size_x = 1, local_size_y = 1) in;
+layout(binding = 0, rgba8) uniform readonly image2D source;
+layout(binding = 1, rgba8) uniform writeonly image2D target;
+uniform ivec4 params;
+void main() {
+    imageStore(target, ivec2(0), imageLoad(source, ivec2(0)));
+}
+"#;
+
+const LM19_ASSEMBLE_BOTTOM_FRAG: &str = r#"#version 450
+precision highp float;
+precision highp int;
+layout(set = 0, binding = 2) uniform texture2D source;
+layout(set = 0, binding = 4) uniform sampler nearest;
+layout(push_constant) uniform Constants {
+    // x = mode (0=rgb8_128, 1=rgba8_128, 2=rgba8_256_tiled), y = dst_qx, z = dst_qy, w = src_qx | (src_qy << 16)
+    ivec4 params;
+};
+layout(location = 0) out vec4 painted;
+void main() {
+    ivec2 fp = ivec2(gl_FragCoord.xy);
+    int nx = (fp.x * 4) / params.y;
+    int ny_bot = (fp.y * 4) / params.z;
+    int y = 319 - ny_bot;
+    int m = (nx & 1) | ((y & 1) << 1) | ((nx & 2) << 1) | ((y & 2) << 2) | ((nx & 4) << 2) | ((y & 4) << 3);
+    int tile_idx = ((y >> 3) * 30 + (nx >> 3)) * 64 + m;
+    ivec2 src_q = ivec2(params.w & 0xFFFF, params.w >> 16);
+    int mode = params.x;
+    if (mode == 0) {
+        uint start = uint(tile_idx) << 2u;
+        uint q_hi, q_lo;
+        umulExtended(start, 0xAAAAAAABu, q_hi, q_lo);
+        uint idx0 = q_hi >> 1u;
+        uint rem = start - idx0 * 3u;
+        uint idx1 = idx0 + 1u;
+        ivec2 p0 = ivec2(int(idx0 & 127u), 415 - int(idx0 >> 7u));
+        ivec2 p1 = ivec2(int(idx1 & 127u), 415 - int(idx1 >> 7u));
+        uvec4 c0 = uvec4(round(texelFetch(sampler2D(source, nearest), ((p0 * 2 + 1) * src_q) >> 3, 0) * 255.0));
+        uvec4 c1 = uvec4(round(texelFetch(sampler2D(source, nearest), ((p1 * 2 + 1) * src_q) >> 3, 0) * 255.0));
+        uint w0 = c0.b | (c0.g << 8u) | (c0.r << 16u);
+        uint w1 = c1.b | (c1.g << 8u) | (c1.r << 16u);
+        uint v;
+        if (rem == 0u) {
+            v = w0 | ((w1 & 0xFFu) << 24u);
+        } else if (rem == 1u) {
+            v = (w0 >> 8u) | ((w1 & 0xFFFFu) << 16u);
+        } else {
+            v = (w0 >> 16u) | ((w1 & 0xFFFFFFu) << 8u);
+        }
+        painted = vec4(float(v >> 24u), float((v >> 16u) & 255u), float((v >> 8u) & 255u), float(v & 255u)) * (1.0 / 255.0);
+    } else if (mode == 1) {
+        uint idx = uint(tile_idx);
+        ivec2 p = ivec2(int(idx & 127u), 415 - int(idx >> 7u));
+        painted = texelFetch(sampler2D(source, nearest), ((p * 2 + 1) * src_q) >> 3, 0);
+    } else {
+        uint st = uint(tile_idx) >> 6u;
+        ivec2 p = ivec2(int(((st & 31u) << 3u) | uint(nx & 7)), 415 - int(((st >> 5u) << 3u) | uint(y & 7)));
+        painted = texelFetch(sampler2D(source, nearest), ((p * 2 + 1) * src_q) >> 3, 0);
+    }
+}
+"#;
 
 const SHADOW_D32_RESOLVE_CLEAR_SOURCE: &str = r#"#version 310 es
 precision highp float;
@@ -1475,7 +1620,7 @@ impl Maker {
         if let (&[vertex_module, fragment_module], true) = (modules.as_slice(), drawn) {
             let (bindings, attributes) = shaded_input(&ANY_INPUT[..inputs_of(vertex)]);
             let baked = Baked { blend: None, color_mask: 0xF, depth_only: false, dyn_blend: self.device.dynamic3.is_some() && crate::prof::lm17c() };
-            made = self.device.pipeline(self.device.cache, &self.layout, self.pass, vertex_module, fragment_module, baked, (&bindings, &attributes, ANY_INPUT)).map(|pipeline| {
+            made = self.device.pipeline(self.device.cache, &self.layout, self.pass, vertex_module, Some(fragment_module), baked, (&bindings, &attributes, ANY_INPUT)).map(|pipeline| {
                 let mut kept = self.made.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 kept.push_back(pipeline);
                 if kept.len() > 64 {
@@ -1659,6 +1804,8 @@ impl VkExec {
             programs: HashMap::new(),
             fresh_uploads: HashSet::new(),
             modules: HashMap::new(),
+            depth_pipelines: Default::default(),
+            assemble_bottom_prog: None,
             passes: HashMap::new(),
             clearing: HashMap::new(),
             partner_depth: HashMap::new(),
@@ -3400,23 +3547,45 @@ void main() {
 
     /// a stage's module, shared by the programs with its source
     fn module(&mut self, (key, stage, source): (u64, naga::ShaderStage, &str)) -> Result<vk::ShaderModule, String> {
-        if let Some((module, users)) = self.modules.get_mut(&key) {
+        if let Some((module, _, users)) = self.modules.get_mut(&key) {
             *users += 1;
             return Ok(*module);
         }
         let words = spirv(key, stage, &source)?;
         let module = self.device.module(&words)?;
-        self.modules.insert(key, (module, 1));
+        let posonly = if stage == naga::ShaderStage::Vertex {
+            let stripped = strip_vertex_varyings(&words);
+            if stripped.len() < words.len() {
+                self.device.module(&stripped).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.modules.insert(key, (module, posonly, 1));
         Ok(module)
     }
 
     fn let_go(&mut self, key: u64) {
-        let Some((module, users)) = self.modules.get_mut(&key) else { return };
+        let Some((module, posonly, users)) = self.modules.get_mut(&key) else { return };
         *users -= 1;
         if *users == 0 {
-            let module = *module;
+            let (module, posonly) = (*module, *posonly);
             self.modules.remove(&key);
             self.recorder.doomed.push_back((self.recorder.serial, Doomed::Module(module)));
+            if let Some(pm) = posonly {
+                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Module(pm)));
+            }
+            let serial = self.recorder.serial;
+            self.depth_pipelines.retain(|&(vkey, ..), &mut pipe| {
+                if vkey == key {
+                    self.recorder.doomed.push_back((serial, Doomed::Pipeline(pipe)));
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 
@@ -3581,6 +3750,16 @@ void main() {{
             use std::fmt::Write;
             let _ = write!(s, "plane serial={serial} dst={}/{} ext={}x{}+{}x{} path=vop2", dests[0].0, dests[1].0, exts[0].0, exts[0].1, exts[1].0, exts[1].1);
         });
+        if let Ok(path) = std::fs::read_to_string("/tmp/pn_shot_path") {
+            let _ = std::fs::remove_file("/tmp/pn_shot_path");
+            let path = path.trim();
+            if !path.is_empty() {
+                if let (Ok(ext), Ok(bytes)) = (self.extent(screens[0]), self.read(screens[0], 4)) {
+                    let _ = std::fs::write(path, &bytes);
+                    let _ = std::fs::write(format!("{path}.meta"), format!("{} {}", ext.0, ext.1));
+                }
+            }
+        }
         Ok(Some(Read { staging: None, extent: exts[0], serial }))
     }
 
@@ -3911,7 +4090,7 @@ void main() {{
         }
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs]) };
         let pt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
-        let pipeline = self.device.pipeline(self.device.cache, &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
+        let pipeline = self.device.pipeline(self.device.cache, &self.layout, pass, program.vertex, Some(program.fragment), baked, (&bindings, &attributes, key))?;
         if pt0 != 0 {
             let us = crate::prof::now_us().saturating_sub(pt0);
             let b = baked.blend.unwrap_or(0);
@@ -3931,6 +4110,80 @@ void main() {{
             }
         }
         Ok(pipeline)
+    }
+
+    /// Vertex-only (no fragment shader, stripped varyings) pipeline shared across
+    /// all programs using the same vertex stage, for DepthOnly Z-prepass and shadow_d32.
+    fn posonly_pipeline(&mut self, program_id: NonZeroU32, has_color: bool, pass: vk::RenderPass, key: [u8; 16]) -> Result<vk::Pipeline, String> {
+        let (vkey, inputs, full_vert) = {
+            let p = self.programs.get(&program_id).ok_or("no such program")?;
+            (p.stages[0], p.inputs, p.vertex)
+        };
+        let cache_key = (vkey, pass, key, has_color);
+        if let Some(&pipe) = self.depth_pipelines.get(&cache_key) {
+            return Ok(pipe);
+        }
+        let vert_mod = self.modules.get(&vkey).and_then(|(_, pm, _)| *pm).unwrap_or(full_vert);
+        let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..inputs]) };
+        let use_dyn = has_color && self.device.dynamic3.is_some() && crate::prof::lm17c();
+        let baked = Baked {
+            blend: None,
+            color_mask: 0,
+            depth_only: !has_color,
+            dyn_blend: use_dyn,
+        };
+        let pt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
+        let pipe = self.device.pipeline(self.device.cache, &self.layout, pass, vert_mod, None, baked, (&bindings, &attributes, key))?;
+        if pt0 != 0 {
+            let us = crate::prof::now_us().saturating_sub(pt0);
+            crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "vk_pipe_posonly us={us} has_col={} tri={}", has_color as u8, (key == TRIANGLES) as u8); });
+        }
+        self.depth_pipelines.insert(cache_key, pipe);
+        Ok(pipe)
+    }
+
+    /// Exp 19A: assemble Luigi's Mansion 0x1f000000 (240x320 RGBA8 tiled) directly
+    /// into its scaled target texture in 1 single load=DC graphics pass (7 disjoint draws,
+    /// zero scale_through_buffer compute/copy, zero divisions).
+    pub(super) fn assemble_bottom_fast(
+        &mut self,
+        target: glow::Texture,
+        dst_q: (u32, u32),
+        sources: [(glow::Texture, (u32, u32), i32, i32, i32); 3],
+    ) -> Result<bool, String> {
+        if !self.device.paints || self.painter.is_none() {
+            return Ok(false);
+        }
+        let prog = match self.assemble_bottom_prog {
+            Some(p) => p,
+            None => {
+                let p = self.compute_with_fragment(LM19_ASSEMBLE_BOTTOM_COMPUTE, Some(LM19_ASSEMBLE_BOTTOM_FRAG.to_owned()))?;
+                self.assemble_bottom_prog = Some(p);
+                p
+            }
+        };
+        if !self.can_scissor_copy(prog) {
+            return Ok(false);
+        }
+        let sx = |x: i32| (x * dst_q.0 as i32) / 4;
+        let sy = |y: i32| (y * dst_q.1 as i32) / 4;
+        for (src_tex, src_q, mode, start, end) in sources {
+            let packed_sq = (src_q.0 as i32 & 0xFFFF) | ((src_q.1 as i32) << 16);
+            let params = [mode, dst_q.0 as i32, dst_q.1 as i32, packed_sq];
+            let values: [(&str, &[i32]); 1] = [("params", &params)];
+            let mut tile = start;
+            while tile < end {
+                let x = tile % 30;
+                let next = if x == 0 && end - tile >= 30 { end / 30 * 30 } else { (tile + 30 - x).min(end) };
+                let y = tile / 30 * 8;
+                let w = (next - tile).min(30) * 8;
+                let h = ((next - tile) / 30).max(1) * 8;
+                let area = [sx(x * 8), sy(320 - y - h), sx(w), sy(h)];
+                self.dispatch(prog, [src_tex, target], &values, (1, 1), area)?;
+                tile = next;
+            }
+        }
+        Ok(true)
     }
 
     /// a draw, held back while a pass into another target is open that it has
@@ -4155,7 +4408,7 @@ void main() {{
                 scope.spawn(|| {
                     while let Some(&(vertex, fragment, inputs)) = stages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         let (bindings, attributes) = shaded_input(&ANY_INPUT[..inputs]);
-                        match device.pipeline(cache, layout, pass, vertex, fragment, Baked { blend: None, color_mask: 0xF, depth_only: false, dyn_blend: device.dynamic3.is_some() && crate::prof::lm17c() }, (&bindings, &attributes, ANY_INPUT)) {
+                        match device.pipeline(cache, layout, pass, vertex, Some(fragment), Baked { blend: None, color_mask: 0xF, depth_only: false, dyn_blend: device.dynamic3.is_some() && crate::prof::lm17c() }, (&bindings, &attributes, ANY_INPUT)) {
                             Ok(pipeline) => {
                                 device.destroy_pipeline(pipeline);
                                 made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4617,8 +4870,12 @@ void main() {{
 
             let target = self.targets.get(target_id).ok_or("no such framebuffer")?;
             let (pass, extent, color, depth) = (target.pass, target.extent, target.color, target.depth);
-            let baked = Baked { blend: job.blend.map(|(config, _)| config), color_mask: job.color_mask, depth_only: color.is_none(), dyn_blend: false };
-            let pipeline = self.pipeline(job.program.0, baked, pass, key)?;
+            let pipeline = if mode == PrepassMode::DepthOnly && crate::prof::lm19b() {
+                self.posonly_pipeline(job.program.0, color.is_some(), pass, key)?
+            } else {
+                let baked = Baked { blend: job.blend.map(|(config, _)| config), color_mask: job.color_mask, depth_only: color.is_none(), dyn_blend: false };
+                self.pipeline(job.program.0, baked, pass, key)?
+            };
             let area_miss = self.recorder.pass == Some(target_id) && {
                 let a = self.recorder.pass_area;
                 job_sc.offset.x < a.offset.x
@@ -5102,8 +5359,14 @@ impl Drop for VkExec {
                     device.destroy_pipeline(pipeline);
                 }
             }
-            for (_, (module, _)) in self.modules.drain() {
+            for (_, pipe) in self.depth_pipelines.drain() {
+                device.destroy_pipeline(pipe);
+            }
+            for (_, (module, posonly, _)) in self.modules.drain() {
                 device.device.destroy_shader_module(module, None);
+                if let Some(pm) = posonly {
+                    device.device.destroy_shader_module(pm, None);
+                }
             }
             for target in self.targets.drain() {
                 if target.framebuffer != vk::Framebuffer::null() {
