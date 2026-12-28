@@ -152,29 +152,32 @@ fn split_run_blocks(vertex: &str) -> Option<(&str, Vec<Vec<&str>>)> {
         }
     }
     let body = &body_start[..end?];
-    let mut blocks = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    let mut had_child = Vec::new();
-    for (idx, ch) in body.char_indices() {
-        if ch == '{' {
-            if let Some(last) = had_child.last_mut() {
-                *last = true;
-            }
-            stack.push(idx + 1);
-            had_child.push(false);
-        } else if ch == '}' {
-            let start = stack.pop()?;
-            let parent = had_child.pop()?;
-            if !parent {
-                let lines: Vec<&str> = body[start..idx]
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                if !lines.is_empty() {
-                    blocks.push(lines);
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut in_op_block = false;
+    let mut cur: Vec<&str> = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_op_block {
+            if line == "}" {
+                if !cur.is_empty() {
+                    blocks.push(std::mem::take(&mut cur));
                 }
+                in_op_block = false;
+            } else {
+                cur.push(line);
             }
+            continue;
+        }
+        if line == "{" {
+            in_op_block = true;
+            cur.clear();
+            continue;
+        }
+        if line.ends_with(';') && !line.starts_with("vec4 ") && !line.starts_with("ivec") && !line.starts_with("bvec") && !line.starts_with("int ") && !line.starts_with("return") {
+            blocks.push(vec![line]);
         }
     }
     Some((body, blocks))
@@ -184,6 +187,66 @@ fn parse_assign(line: &str) -> Option<(&str, &str)> {
     let line = line.strip_suffix(';')?.trim();
     let (lhs, rhs) = line.split_once('=')?;
     Some((lhs.trim(), rhs.trim()))
+}
+
+/// Unwraps v0.7.5 inline GLSL RHS expressions such as:
+///   `(expr).xyz` -> `expr`
+///   `capped(expr)` -> `expr`
+fn unwrap_inline_expr(mut expr: &str) -> &str {
+    loop {
+        expr = expr.trim();
+        if let Some(rest) = expr.strip_prefix('(') {
+            // Find matching closing ')' for this opening '('
+            let mut depth = 1usize;
+            let mut close = None;
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(c) = close {
+                let tail = rest[c + 1..].trim();
+                if tail.is_empty() || (tail.starts_with('.') && tail.len() <= 5 && tail[1..].chars().all(|ch| matches!(ch, 'x' | 'y' | 'z' | 'w'))) {
+                    expr = &rest[..c];
+                    continue;
+                }
+            }
+        }
+        if let Some(inner) = expr.strip_prefix("capped(").and_then(|r| r.strip_suffix(')')) {
+            expr = inner;
+            continue;
+        }
+        return expr;
+    }
+}
+
+fn split_top_comma(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return Some((s[..i].trim(), s[i + 1..].trim())),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_inline_mul(line: &str) -> Option<(&str, &str, &str)> {
+    let (lhs, rhs) = parse_assign(line)?;
+    let inner = unwrap_inline_expr(rhs);
+    let args = inner.strip_prefix("multiply4(")?.strip_suffix(')')?;
+    let (a, b) = split_top_comma(args)?;
+    Some((lhs, a, b))
 }
 
 fn analyze_vertex_shader(vertex: &str) -> ShaderGuard {
@@ -317,6 +380,13 @@ fn analyze_vertex_shader(vertex: &str) -> ShaderGuard {
                     break;
                 };
                 let parse_mul_block = |blk: &[&str]| -> Option<(usize, String, String)> {
+                    if blk.len() == 1 {
+                        let (lhs, a, b) = parse_inline_mul(blk[0])?;
+                        let factor_word = parse_float_word(a)?;
+                        let src_var = b.split('.').next()?.trim().to_owned();
+                        let dest_var = lhs.split('.').next()?.trim().to_owned();
+                        return Some((factor_word, src_var, dest_var));
+                    }
                     let (f_lhs, f_rhs) = parse_assign(blk.first()?)?;
                     if f_lhs != "vec4 a" {
                         return None;
@@ -422,8 +492,19 @@ fn analyze_vertex_shader(vertex: &str) -> ShaderGuard {
         } else {
             let bi = hits[0];
             let b0 = &blocks[bi];
-            let ok_load = b0.first().and_then(|l| parse_assign(l)) == Some(("vec4 a", "floats[7].wwww"));
-            let temp_info: Option<(String, bool, Vec<char>)> = if ok_load {
+            let temp_info: Option<(String, bool, Vec<char>)> = if b0.len() == 1 {
+                parse_assign(b0[0]).and_then(|(lhs, rhs)| {
+                    if unwrap_inline_expr(rhs) != "floats[7].wwww" {
+                        return None;
+                    }
+                    let base = lhs.split('.').next()?.trim();
+                    if base.is_empty() {
+                        return None;
+                    }
+                    let (all, comps) = written_comps(lhs, base)?;
+                    Some((base.to_owned(), all, comps))
+                })
+            } else if b0.first().and_then(|l| parse_assign(l)) == Some(("vec4 a", "floats[7].wwww")) {
                 if b0.len() == 2 {
                     parse_assign(b0[1]).and_then(|(lhs, rhs)| (rhs == "a").then(|| (lhs.to_owned(), true, Vec::new())))
                 } else if b0.len() >= 3 && b0[1] == "vec4 result = a;" {
@@ -461,58 +542,78 @@ fn analyze_vertex_shader(vertex: &str) -> ShaderGuard {
             if let Some((temp, b0_all, b0_comps)) = temp_info {
                 let mut next_i = bi + 1;
                 if let Some(boff) = blocks.get(next_i) {
-                    if boff.len() >= 4
+                    let is_off_inline = boff.len() == 1
+                        && parse_assign(boff[0]).is_some_and(|(lhs, rhs)| {
+                            let inner = unwrap_inline_expr(rhs);
+                            (lhs == temp || lhs.starts_with(&format!("{temp}.")))
+                                && inner.starts_with("-floats[")
+                                && inner.split_once(" + ").is_some_and(|(_, brhs)| brhs == temp || brhs.starts_with(&format!("{temp}.")))
+                        });
+                    let is_off_block = boff.len() >= 4
                         && boff[0].starts_with("vec4 a = -floats[")
                         && boff[1].starts_with(&format!("vec4 b = {temp}."))
                         && boff[2] == "vec4 result = a + b;"
-                        && boff[3..].iter().all(|l| l.starts_with(&format!("{temp}.")))
-                    {
+                        && boff[3..].iter().all(|l| l.starts_with(&format!("{temp}.")));
+                    if is_off_inline || is_off_block {
                         next_i += 1;
                     }
                 }
                 if let Some(bmul) = blocks.get(next_i) {
-                    if bmul.len() >= 3 {
+                    let mul_info: Option<(&str, &str, bool, Vec<char>)> = if bmul.len() == 1 {
+                        parse_inline_mul(bmul[0]).and_then(|(lhs, arhs, brhs)| {
+                            let (all, comps) = written_comps(lhs, &temp)?;
+                            Some((arhs, brhs, all, comps))
+                        })
+                    } else if bmul.len() >= 3 {
                         if let (Some(("vec4 a", arhs)), Some(("vec4 b", brhs))) = (parse_assign(bmul[0]), parse_assign(bmul[1])) {
-                            if (brhs == temp || brhs.starts_with(&format!("{temp}.")))
-                                && bmul[2].contains("multiply4(a, b)")
-                                && arhs.starts_with("floats[")
-                            {
-                                let (idx_s, tail) = arhs[7..].split_once(']').unwrap_or(("", ""));
-                                if let Ok(reg) = idx_s.parse::<usize>() {
-                                    let swiz = tail.strip_prefix('.').unwrap_or("");
-                                    let words = parse_swizzle_words(reg, swiz);
-                                    if !words.is_empty() && !words.iter().any(|&w| w == 31 || (16..28).contains(&w)) {
-                                        let mut mul_all = false;
-                                        let mut mul_comps = Vec::new();
-                                        if let Some((mlhs, _)) = parse_assign(bmul[2]) {
-                                            if mlhs == "vec4 result" {
-                                                for line in &bmul[3..] {
-                                                    if let Some((wlhs, _)) = parse_assign(line) {
-                                                        match written_comps(wlhs, &temp) {
-                                                            Some((true, _)) => mul_all = true,
-                                                            Some((false, cs)) => {
-                                                                for c in cs {
-                                                                    if !mul_comps.contains(&c) { mul_comps.push(c); }
-                                                                }
-                                                            }
-                                                            None => {}
+                            if bmul[2].contains("multiply4(a, b)") {
+                                let mut mul_all = false;
+                                let mut mul_comps = Vec::new();
+                                if let Some((mlhs, _)) = parse_assign(bmul[2]) {
+                                    if mlhs == "vec4 result" {
+                                        for line in &bmul[3..] {
+                                            if let Some((wlhs, _)) = parse_assign(line) {
+                                                match written_comps(wlhs, &temp) {
+                                                    Some((true, _)) => mul_all = true,
+                                                    Some((false, cs)) => {
+                                                        for c in cs {
+                                                            if !mul_comps.contains(&c) { mul_comps.push(c); }
                                                         }
                                                     }
+                                                    None => {}
                                                 }
-                                            } else if mlhs == temp {
-                                                mul_all = true;
                                             }
                                         }
-                                        let covers_b0 = mul_all || (!b0_all && !b0_comps.is_empty() && b0_comps.iter().all(|c| mul_comps.contains(c)));
-                                        let next_overwrites = blocks.get(next_i + 1).is_some_and(|blk| {
-                                            blk.iter().any(|l| parse_assign(l).is_some_and(|(lhs, _)| lhs == temp))
-                                        });
-                                        let dead_after = blocks[next_i + 1..].iter().all(|blk| {
-                                            blk.iter().all(|l| !mentions_ident(l, &temp))
-                                        });
-                                        if covers_b0 || next_overwrites || dead_after {
-                                            parsed = Word31Guard::ZeroWhen(words);
-                                        }
+                                    } else if mlhs == temp {
+                                        mul_all = true;
+                                    }
+                                }
+                                Some((arhs, brhs, mul_all, mul_comps))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((arhs, brhs, mul_all, mul_comps)) = mul_info {
+                        if (brhs == temp || brhs.starts_with(&format!("{temp}."))) && arhs.starts_with("floats[") {
+                            let (idx_s, tail) = arhs[7..].split_once(']').unwrap_or(("", ""));
+                            if let Ok(reg) = idx_s.parse::<usize>() {
+                                let swiz = tail.strip_prefix('.').unwrap_or("");
+                                let words = parse_swizzle_words(reg, swiz);
+                                if !words.is_empty() && !words.iter().any(|&w| w == 31 || (16..28).contains(&w)) {
+                                    let covers_b0 = mul_all || (!b0_all && !b0_comps.is_empty() && b0_comps.iter().all(|c| mul_comps.contains(c)));
+                                    let next_overwrites = blocks.get(next_i + 1).is_some_and(|blk| {
+                                        blk.iter().any(|l| parse_assign(l).is_some_and(|(lhs, _)| lhs == temp))
+                                    });
+                                    let dead_after = blocks[next_i + 1..].iter().all(|blk| {
+                                        blk.iter().all(|l| !mentions_ident(l, &temp))
+                                    });
+                                    if covers_b0 || next_overwrites || dead_after {
+                                        parsed = Word31Guard::ZeroWhen(words);
                                     }
                                 }
                             }
@@ -1556,5 +1657,35 @@ impl VkExec {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod guard_v075_tests {
+    use super::*;
+
+    #[test]
+    fn analyzes_v075_inline_vertex_glsl_for_w31_and_indirect() {
+        let vs = r#"
+void run() {
+    vec4 v0 = in_0;
+    vec4 v1 = in_1;
+    vec4 r0 = vec4(0.0);
+    vec4 r1 = vec4(0.0);
+    r1.x = (multiply4(floats[10].xxxx, v1.xxxx)).x;
+    {
+        vec4 a = r1.xxxx;
+        address.x = to_int(a.x);
+    }
+    r0 = uniform_at(16 + address.x);
+    r0.w = (floats[7].wwww).w;
+    r0.w = (-floats[8].xxxx + r0.wwww).w;
+    r0.w = (multiply4(floats[9].xxxx, r0.wwww)).w;
+    o0 = r0;
+}
+"#;
+        let sg = analyze_vertex_shader(vs);
+        assert!(matches!(sg.indirect, IndirectGuard::Checked(_)), "expected Checked indirect, got {:?}", sg.indirect);
+        assert_eq!(sg.word31, Word31Guard::ZeroWhen(vec![36]), "expected ZeroWhen([36]), got {:?}", sg.word31);
     }
 }
