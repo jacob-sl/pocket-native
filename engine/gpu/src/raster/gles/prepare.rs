@@ -63,11 +63,20 @@ fn switched(field: &str) -> Option<(&str, Option<u16>)> {
 /// a setup as the manifest keeps it, flags and the registers its program
 /// comes from: the program's fragment constants, whether it writes depth
 /// and its lighting's shape, None for lighting that is off.
-fn setup<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<([u32; FRAGMENT_CONSTANTS], bool, Vec<u32>)> {
+fn setup<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<([u32; FRAGMENT_CONSTANTS], bool, Vec<u32>, Option<u32>)> {
     let flags = u32::from_str_radix(fields.next()?, 16).ok()?;
     let mut r = [0u32; 0x300];
+    let mut saved_l26: Option<u32> = None;
+    let mut saved_allin: Option<[u32; 5]> = None;
     for (register, value) in fields.filter_map(|field| field.split_once('=')) {
-        if let (Ok(register @ 0..0x300), Ok(value)) = (usize::from_str_radix(register, 16), u32::from_str_radix(value, 16)) {
+        if register == "l26" {
+            saved_l26 = u32::from_str_radix(value, 16).ok();
+        } else if register == "allin" {
+            let parts: Vec<u32> = value.split(':').filter_map(|p| u32::from_str_radix(p, 16).ok()).collect();
+            if parts.len() == 5 {
+                saved_allin = Some([parts[0], parts[1], parts[2], parts[3], parts[4]]);
+            }
+        } else if let (Ok(register @ 0..0x300), Ok(value)) = (usize::from_str_radix(register, 16), u32::from_str_radix(value, 16)) {
             r[register] = value;
         }
     }
@@ -79,8 +88,13 @@ fn setup<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<([u32; FRAGMEN
     // one with an alpha apart noted where the GPU sampled ETC1A4 itself, no
     // draw's where it doesn't
     let apart = if crate::raster::SAMPLES_ETC1A4.load(std::sync::atomic::Ordering::Relaxed) { flags >> 4 & 7 } else { 0 };
-    let (constants, lighting) = fragment_constants(&r, flags & 7, apart, sources, flags >> 12 & 3, writes_depth, (flags & 1 << 17 != 0).then_some(&packed[..]));
-    Some((constants, writes_depth, lighting))
+    let (constants, mut lighting) = fragment_constants(&r, flags & 7, apart, sources, flags >> 12 & 3, writes_depth, (flags & 1 << 17 != 0).then_some(&packed[..]));
+    if let Some(tail) = saved_allin {
+        if !lighting.is_empty() {
+            lighting.extend_from_slice(&tail);
+        }
+    }
+    Some((constants, writes_depth, lighting, saved_l26))
 }
 
 impl Gles {
@@ -154,17 +168,21 @@ impl Gles {
                 }
                 None => continue,
             };
-            let Some((mut constants, writes_depth, mut lighting)) = setup(fields) else { continue };
+            let Some((mut constants, writes_depth, mut lighting, saved_l26)) = setup(fields) else { continue };
             if constants[26] != 0 && !lighting.is_empty() {
-                let sec_mask = super::sources::combiner_secondary_mask(&constants) & 7;
-                let mut bits = 6 | 8;
-                if (sec_mask & 2) == 0 {
-                    bits |= 16;
+                if let Some(l26) = saved_l26 {
+                    constants[26] = l26;
+                } else {
+                    let sec_mask = super::sources::combiner_secondary_mask(&constants) & 7;
+                    let mut bits = 6 | 8;
+                    if (sec_mask & 2) == 0 {
+                        bits |= 16;
+                    }
+                    if (sec_mask & 1) != 0 {
+                        bits |= 32;
+                    }
+                    constants[26] |= bits;
                 }
-                if (sec_mask & 1) != 0 {
-                    bits |= 32;
-                }
-                constants[26] |= bits;
             }
             if !self.noted.insert((constants, writes_depth, lighting.clone(), vertex)) {
                 kept.pop();
@@ -440,10 +458,15 @@ impl Gles {
             let rest = fields.clone().collect::<Vec<_>>().join(" ");
             // a line that builds nothing new comes off what the start shows
             let fewer = || _ = PREPARING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            let (Some(vertex), Some((constants, writes_depth, lighting))) = (stage, setup(fields)) else {
+            let (Some(vertex), Some((mut constants, writes_depth, lighting, saved_l26))) = (stage, setup(fields)) else {
                 fewer();
                 continue;
             };
+            if constants[26] != 0 && !lighting.is_empty() {
+                if let Some(l26) = saved_l26 {
+                    constants[26] = l26;
+                }
+            }
             // the manifest's own, or an earlier line's
             let key = (constants, writes_depth, lighting, vertex);
             if self.programs.contains_key(&key) || self.precached.contains_key(&key) || self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&key)) {

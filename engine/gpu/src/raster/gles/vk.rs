@@ -1618,7 +1618,7 @@ impl Maker {
             made = self.device.pipeline(self.device.cache, &self.layout, self.pass, vertex_module, Some(fragment_module), baked, (&bindings, &attributes, ANY_INPUT)).map(|pipeline| {
                 let mut kept = self.made.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 kept.push_back(pipeline);
-                if kept.len() > 64 {
+                if kept.len() > 4 {
                     kept.pop_front().into_iter().for_each(|oldest| self.device.destroy_pipeline(oldest));
                 }
             });
