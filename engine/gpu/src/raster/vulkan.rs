@@ -34,6 +34,8 @@ pub(crate) struct Caps {
     pub(crate) store_op_none: bool,
     /// VK_EXT_color_write_enable for dynamic depth-only prepass without extra pipelines
     pub(crate) color_write_enable: bool,
+    /// VK_EXT_extended_dynamic_state3 blend/mask dynamic states
+    pub(crate) dynamic_blend: bool,
 }
 
 pub(crate) struct Device {
@@ -67,6 +69,7 @@ pub(crate) struct Device {
     pub(crate) pool: vk::CommandPool,
     pub(crate) push: Option<ash::khr::push_descriptor::Device>,
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
+    pub(crate) dynamic3: Option<ash::ext::extended_dynamic_state3::Device>,
     pub(crate) color_write_enable: Option<ash::ext::color_write_enable::Device>,
     pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
     pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
@@ -167,10 +170,12 @@ impl Device {
             .optimal_tiling_features
             .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
         let mut dynamic_features = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+        let mut dynamic3_features = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
         let mut clip_features = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
         let mut cwe_features = vk::PhysicalDeviceColorWriteEnableFeaturesEXT::default();
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut dynamic_features)
+            .push_next(&mut dynamic3_features)
             .push_next(&mut clip_features)
             .push_next(&mut cwe_features);
         unsafe { instance.get_physical_device_features2(physical, &mut features2) };
@@ -202,6 +207,10 @@ impl Device {
             budget: has(ash::ext::memory_budget::NAME),
             store_op_none: has(ash::khr::load_store_op_none::NAME) || has(ash::ext::load_store_op_none::NAME),
             color_write_enable: has(ash::ext::color_write_enable::NAME) && cwe_features.color_write_enable == vk::TRUE,
+            dynamic_blend: has(ash::ext::extended_dynamic_state3::NAME)
+                && dynamic3_features.extended_dynamic_state3_color_blend_enable == vk::TRUE
+                && dynamic3_features.extended_dynamic_state3_color_blend_equation == vk::TRUE
+                && dynamic3_features.extended_dynamic_state3_color_write_mask == vk::TRUE,
         };
         if !caps.push_descriptor {
             return Err("the driver has no push descriptors".to_owned());
@@ -239,6 +248,7 @@ impl Device {
         for (on, name) in [
             (caps.push_descriptor, ash::khr::push_descriptor::NAME),
             (caps.dynamic_state, ash::ext::extended_dynamic_state::NAME),
+            (caps.dynamic_blend, ash::ext::extended_dynamic_state3::NAME),
             (caps.color_write_enable, ash::ext::color_write_enable::NAME),
             (caps.clip_control, ash::ext::depth_clip_control::NAME),
             (caps.pipeline_library, ash::khr::pipeline_library::NAME),
@@ -257,12 +267,19 @@ impl Device {
             }
         }
         let mut dynamic_on = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
+        let mut dynamic3_on = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+            .extended_dynamic_state3_color_blend_enable(true)
+            .extended_dynamic_state3_color_blend_equation(true)
+            .extended_dynamic_state3_color_write_mask(true);
         let mut clip_on = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
         let mut library_on = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
         let mut cwe_on = vk::PhysicalDeviceColorWriteEnableFeaturesEXT::default().color_write_enable(true);
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&enabled);
         if caps.dynamic_state {
             info = info.push_next(&mut dynamic_on);
+        }
+        if caps.dynamic_blend {
+            info = info.push_next(&mut dynamic3_on);
         }
         if caps.color_write_enable {
             info = info.push_next(&mut cwe_on);
@@ -289,6 +306,7 @@ impl Device {
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let push = caps.push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
+        let dynamic3 = caps.dynamic_blend.then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
         let color_write_enable = caps.color_write_enable.then(|| ash::ext::color_write_enable::Device::new(&instance, &device));
         let memory_fd = (caps.share || caps.planes).then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         let semaphore_fd = (caps.share || caps.sync_files).then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
@@ -319,6 +337,7 @@ impl Device {
             pool,
             push,
             dynamic,
+            dynamic3,
             color_write_enable,
             memory_fd,
             semaphore_fd,
@@ -824,6 +843,19 @@ pub(crate) struct Baked {
     pub(crate) blend: Option<u32>,
     pub(crate) color_mask: u32,
     pub(crate) depth_only: bool,
+    pub(crate) dyn_blend: bool,
+}
+
+pub(crate) fn blend_equation(config: u32) -> vk::ColorBlendEquationEXT {
+    let factor = |raw: u32| FACTORS.get((raw & 0xF) as usize).copied().unwrap_or(vk::BlendFactor::ONE);
+    let equation = |raw: u32| EQUATIONS.get((raw & 7) as usize).copied().unwrap_or(vk::BlendOp::ADD);
+    vk::ColorBlendEquationEXT::default()
+        .color_blend_op(equation(config))
+        .alpha_blend_op(equation(config >> 8))
+        .src_color_blend_factor(factor(config >> 16))
+        .dst_color_blend_factor(factor(config >> 20))
+        .src_alpha_blend_factor(factor(config >> 24))
+        .dst_alpha_blend_factor(factor(config >> 28))
 }
 
 pub(crate) const SAMPLERS: u32 = 16;
@@ -1060,7 +1092,7 @@ impl Device {
         }
         let attachments = [attachment];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments[..usize::from(!baked.depth_only)]);
-        let mut states = Vec::with_capacity(15);
+        let mut states = Vec::with_capacity(18);
         states.extend_from_slice(&[
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
@@ -1079,6 +1111,11 @@ impl Device {
         ]);
         if self.caps.color_write_enable && !baked.depth_only {
             states.push(vk::DynamicState::COLOR_WRITE_ENABLE_EXT);
+        }
+        if baked.dyn_blend && self.caps.dynamic_blend && !baked.depth_only {
+            states.push(vk::DynamicState::COLOR_BLEND_ENABLE_EXT);
+            states.push(vk::DynamicState::COLOR_BLEND_EQUATION_EXT);
+            states.push(vk::DynamicState::COLOR_WRITE_MASK_EXT);
         }
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
         if self.caps.pipeline_library {

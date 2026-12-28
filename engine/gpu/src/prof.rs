@@ -8,6 +8,29 @@ static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
 // Probe builds only. Exactly one mode per capture. Split submissions
 // intentionally perturb queueing and must never enter a performance A/B.
 static MODE: AtomicU32 = AtomicU32::new(0);
+// Live-toggleable Exp 17 bits: bit0=17A (upload_cmd), bit1=17B (async prog_build), bit2=17C (EDS3 dyn_blend).
+// Value 0xFFFF_FFFF means "use env defaults".
+static LM17_OVERRIDE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn lm17_env_bits() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let a = (std::env::var("ZAKURO_LM17A").as_deref() == Ok("1")) as u32;
+        let b = (std::env::var("ZAKURO_LM17B").as_deref() == Ok("1")) as u32;
+        let c = (std::env::var("ZAKURO_LM17C").as_deref() == Ok("1")) as u32;
+        let all = (std::env::var("ZAKURO_LM17").as_deref() == Ok("1")) as u32;
+        if all != 0 { 7 } else { a | (b << 1) | (c << 2) }
+    })
+}
+
+#[inline]
+pub fn lm17_bits() -> u32 {
+    let ov = LM17_OVERRIDE.load(Ordering::Acquire);
+    if ov != u32::MAX { ov } else { lm17_env_bits() }
+}
+#[inline] pub fn lm17a() -> bool { (lm17_bits() & 1) != 0 }
+#[inline] pub fn lm17b() -> bool { (lm17_bits() & 2) != 0 }
+#[inline] pub fn lm17c() -> bool { (lm17_bits() & 4) != 0 }
 static LM12_RUNS: AtomicU64 = AtomicU64::new(0);
 static LM12_DRAWS: AtomicU64 = AtomicU64::new(0);
 static LM14_SH_DRAWS: AtomicU64 = AtomicU64::new(0);
@@ -120,12 +143,21 @@ pub fn tick() {
     let mut parts = content.split_whitespace();
     let out_path = parts.next().unwrap_or("/tmp/pn_prof_out.txt").to_owned();
     let dur_ms: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(3000);
-    let mode = match parts.next() {
+    let mode_tok = parts.next();
+    let mode = match mode_tok {
         Some("candidate") | Some("lm12") if lm12() => 4,
         Some("split") => 3,
         Some("shadow_d32") => 8,
         Some("vop2") => 9,
-        _ => 0,
+        Some("lm17a") => { LM17_OVERRIDE.store(1, Ordering::Release); 17 }
+        Some("lm17b") => { LM17_OVERRIDE.store(2, Ordering::Release); 18 }
+        Some("lm17c") => { LM17_OVERRIDE.store(4, Ordering::Release); 19 }
+        Some("lm17ab") => { LM17_OVERRIDE.store(3, Ordering::Release); 20 }
+        Some("lm17ac") => { LM17_OVERRIDE.store(5, Ordering::Release); 21 }
+        Some("lm17bc") => { LM17_OVERRIDE.store(6, Ordering::Release); 22 }
+        Some("lm17all") => { LM17_OVERRIDE.store(7, Ordering::Release); 23 }
+        Some("lm17off") => { LM17_OVERRIDE.store(0, Ordering::Release); 0 }
+        _ => { LM17_OVERRIDE.store(u32::MAX, Ordering::Release); 0 }
     };
     LM12_RUNS.store(0, Ordering::Relaxed);
     LM12_DRAWS.store(0, Ordering::Relaxed);
@@ -135,7 +167,7 @@ pub fn tick() {
     LM14_SH_CAS.store(0, Ordering::Relaxed);
     MODE.store(mode, Ordering::Release);
     let mut lines = Vec::with_capacity(8192);
-    lines.push(format!("0 start t_us={now} dur_ms={dur_ms} mode={mode} quarters={}", crate::quarters()));
+    lines.push(format!("0 start t_us={now} dur_ms={dur_ms} mode={mode} lm17={} quarters={}", lm17_bits(), crate::quarters()));
     append_fdinfo(&mut lines, 0);
     if let Ok(mut guard) = STATE.lock() {
         *guard = Some(State { out_path, start_us: now, lines });

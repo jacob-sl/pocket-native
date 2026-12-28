@@ -5941,6 +5941,34 @@ impl Gles {
         // them again there doubled the string work of every program
         let was_ready = self.spirv_ready.contains(&key) as u8;
         let on_worker = self.worker.here() as u8;
+        #[cfg(feature = "vulkan")]
+        if vulkan() && crate::prof::lm17b() && on_worker == 0 && was_ready != 0 {
+            let program = vk::reserve_program_id();
+            self.spirv_ready.remove(&key);
+            self.programs.insert(key.clone(), program);
+            self.fingerprints.1.insert(program, fingerprint);
+            let name = self.lines.get(&key).copied().or_else(|| self.note_program(&key));
+            self.cap_programs(&key);
+            let (v, f) = (compiled, fragment);
+            self.worker.post_keeping(move || {
+                let bt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
+                let res: Result<(), String> = vk(|vk| {
+                    vk.build_program_at(program, &v, &f)?;
+                    if let Some(name) = name {
+                        vk.name_program(program, name);
+                    }
+                    Ok(())
+                });
+                if let Err(e) = res {
+                    log::error!("lm17b async build_program_at failed: {e}");
+                }
+                if bt0 != 0 {
+                    let us = crate::prof::now_us().saturating_sub(bt0);
+                    crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "prog_build_async us={us}"); });
+                }
+            });
+            return Ok(Some(program));
+        }
         let bt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
         let build = |this: &mut Self| {
             if let Some(&program) = this.programs.get(&key) {
@@ -9580,7 +9608,7 @@ mod tests {
         let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
         let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
         let (bindings, attributes) = vulkan::triangles_input();
-        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
+        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false, dyn_blend: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
         let fill = |bytes: &[u8], usage| {
             let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
