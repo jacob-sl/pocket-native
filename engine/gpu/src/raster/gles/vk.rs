@@ -280,6 +280,7 @@ struct Recorder {
     timed: VecDeque<(u64, (u64, vk::Semaphore))>,
     command: vk::CommandBuffer,
     upload: Option<vk::CommandBuffer>,
+    fresh_uploads: HashSet<NonZeroU32>,
     serial: u64,
     done: u64,
     flying: VecDeque<(u64, vk::Fence, vk::CommandBuffer, Option<vk::CommandBuffer>)>,
@@ -446,7 +447,7 @@ impl Recorder {
         let clock = if device.caps.sync_files { device.sync_semaphore().ok().map(|semaphore| Clock { spare: vec![semaphore], free: 0 }) } else { None };
         let family = unsafe { device.instance.get_physical_device_queue_family_properties(device.physical) };
         log::info!("queue timestampValidBits={}", family[device.family as usize].timestamp_valid_bits);
-        let mut recorder = Recorder { pool, clock, timed: VecDeque::new(), command: vk::CommandBuffer::null(), upload: None, serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pass_had_shadow: false, pending_copies: Vec::new(), pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0, prof_draws: 0, prof_verts: 0, prof_shadow: 0, prof_pass_desc: String::new() };
+        let mut recorder = Recorder { pool, clock, timed: VecDeque::new(), command: vk::CommandBuffer::null(), upload: None, fresh_uploads: HashSet::new(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pass_had_shadow: false, pending_copies: Vec::new(), pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0, prof_draws: 0, prof_verts: 0, prof_shadow: 0, prof_pass_desc: String::new() };
         recorder.begin(device)?;
         Ok(recorder)
     }
@@ -485,6 +486,9 @@ impl Recorder {
     }
 
     fn end_3d_pass(&mut self, device: &Device, end_line: u32) -> Option<(NonZeroU32, NonZeroU32)> {
+        // A later upload must not move ahead of an earlier read or write.
+        // Include direct pass closures from dispatch, CoW and ring rollover.
+        self.fresh_uploads.clear();
         if self.pass.take().is_some() {
             if crate::prof::active() && !self.prof_pass_desc.is_empty() {
                 let desc = std::mem::take(&mut self.prof_pass_desc);
@@ -732,7 +736,6 @@ pub(super) struct VkExec {
     targets: Slab<Target>,
     samplers: Slab<vk::Sampler>,
     programs: HashMap<NonZeroU32, Program>,
-    fresh_uploads: HashSet<NonZeroU32>,
     /// a stage's module and the programs using it, by its source
     modules: HashMap<u64, (vk::ShaderModule, Option<vk::ShaderModule>, u32)>,
     depth_pipelines: rustc_hash::FxHashMap<(u64, vk::RenderPass, [u8; 16], bool, bool), vk::Pipeline>,
@@ -1715,6 +1718,18 @@ pub(super) struct Read {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn retire_scanout<const N: usize>(textures: [glow::Texture; N]) {
+    // During TLS teardown the executor may already have destroyed its images.
+    let _ = VK.try_with(|cell| {
+        if let Some(exec) = cell.borrow_mut().as_mut() {
+            for texture in textures {
+                exec.delete_texture(texture);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn confirmed(read: &Read) -> Result<(), String> {
     VK.with_borrow(|v| v.as_ref().filter(|v| v.recorder.done >= read.serial).map(|_| ()).ok_or_else(|| "scanout fence failed".to_owned()))
 }
@@ -1823,7 +1838,6 @@ impl VkExec {
             targets: Slab::default(),
             samplers: Slab::default(),
             programs: HashMap::new(),
-            fresh_uploads: HashSet::new(),
             modules: HashMap::new(),
             depth_pipelines: Default::default(),
             assemble_bottom_prog: None,
@@ -2421,8 +2435,6 @@ void main() {
     #[track_caller]
     fn end_pass(&mut self) -> Option<(NonZeroU32, NonZeroU32)> {
         let line = std::panic::Location::caller().line();
-        // A later upload must not move ahead of a read in this pass.
-        self.fresh_uploads.clear();
         if let Err(e) = self.flush_shadow_d32() {
             log::error!("flush_shadow_d32 failed in end_pass: {e}");
         }
@@ -2434,14 +2446,12 @@ void main() {
     fn submit_rec(&mut self) -> Result<(), String> {
         self.flush_shadow_d32()?;
         self.flush_copies();
-        self.fresh_uploads.clear();
         self.recorder.submit(&self.device)
     }
 
     fn submit_rec_with(&mut self, wait: Option<vk::Semaphore>, signal: Option<vk::Semaphore>) -> Result<(), String> {
         self.flush_shadow_d32()?;
         self.flush_copies();
-        self.fresh_uploads.clear();
         self.recorder.submit_with(&self.device, wait, signal)
     }
 
@@ -2506,9 +2516,9 @@ void main() {
         if (cfg!(test) || crate::prof::lm17a()) && self.recorder.pass.is_some() && !attachment {
             let up = self.recorder.upload_cmd(&self.device)?;
             self.device.transition(up, &mut image, vk::ImageLayout::GENERAL);
-            self.fresh_uploads.insert(id.0);
+            self.recorder.fresh_uploads.insert(id.0);
         } else {
-            self.fresh_uploads.remove(&id.0);
+            self.recorder.fresh_uploads.remove(&id.0);
             self.end_pass();
             self.device.transition(self.recorder.command, &mut image, vk::ImageLayout::GENERAL);
         }
@@ -2606,7 +2616,7 @@ void main() {
     }
 
     fn copy_in(&mut self, texture: glow::Texture, bytes: &[u8], regions: &mut [vk::BufferImageCopy]) -> Result<(), String> {
-        let use_upload = (cfg!(test) || crate::prof::lm17a()) && self.recorder.pass.is_some() && self.fresh_uploads.contains(&texture.0);
+        let use_upload = (cfg!(test) || crate::prof::lm17a()) && self.recorder.pass.is_some() && self.recorder.fresh_uploads.contains(&texture.0);
         if !use_upload {
             self.flush_clears(|pending| pending == texture.0);
             self.end_pass();
@@ -3106,7 +3116,6 @@ void main() {
                     }
                     // Resolve the old owner before sharing or replacing its backing.
                     self.flush_shadow_d32()?;
-                    self.fresh_uploads.clear();
                     self.flush_clears(|pending| pending == images[0].0);
                     self.clears.retain(|(pending, ..)| *pending != images[1].0);
                     self.recorder.end_3d_pass(&self.device, line!());
@@ -3141,6 +3150,7 @@ void main() {
                 }
             }
         }
+        self.flush_shadow_d32()?;
         for texture in images {
             self.flush_clears(|pending| pending == texture.0);
         }
@@ -3519,7 +3529,7 @@ void main() {
     }
 
     pub(super) fn delete_texture(&mut self, texture: glow::Texture) {
-        self.fresh_uploads.remove(&texture.0);
+        self.recorder.fresh_uploads.remove(&texture.0);
         if self.shadow_d32_active.as_ref().is_some_and(|a| a.target == texture.0) {
             let _ = self.flush_shadow_d32();
         }
@@ -3741,8 +3751,14 @@ uniform int dst_w;
 uniform int dst_h;
 void main() {{
     ivec2 p = ivec2(gl_FragCoord.xy);
-    ivec2 src_xy = ivec2(dst_h - 1 - p.y, dst_w - 1 - p.x);
-    painted = vec4(texelFetch(sampler2D(source, nearest), src_xy, 0).{swz}, 1.0);
+    ivec2 dst = ivec2(dst_h, dst_w);
+    ivec2 src_xy = dst - 1 - p.yx;
+    if (all(equal(textureSize(sampler2D(source, nearest), 0), dst))) {{
+        painted = vec4(texelFetch(sampler2D(source, nearest), src_xy, 0).{swz}, 1.0);
+    }} else {{
+        vec2 uv = (vec2(src_xy) + 0.5) / vec2(dst);
+        painted = vec4(textureLod(sampler2D(source, nearest), uv, 0.0).{swz}, 1.0);
+    }}
 }}
 "#);
             let p = self.compute_with_fragment(COPY_COMPUTE_SOURCE, Some(frag))?;
@@ -3776,7 +3792,7 @@ void main() {{
                 &self.device,
                 &mut self.recorder,
                 &mut self.backings,
-                (paint, dc, layout, self.nearest),
+                (paint, dc, layout, self.linear_clamp),
                 [screens[i], dests[i]].map(|t| self.images.get(t.0).expect("checked").backing),
                 &[("dst_w", &[w as i32]), ("dst_h", &[h as i32])],
                 [0, 0, w as i32, h as i32],
@@ -3789,16 +3805,6 @@ void main() {{
             use std::fmt::Write;
             let _ = write!(s, "plane serial={serial} dst={}/{} ext={}x{}+{}x{} path=vop2", dests[0].0, dests[1].0, exts[0].0, exts[0].1, exts[1].0, exts[1].1);
         });
-        if let Ok(path) = std::fs::read_to_string("/tmp/pn_shot_path") {
-            let _ = std::fs::remove_file("/tmp/pn_shot_path");
-            let path = path.trim();
-            if !path.is_empty() {
-                if let (Ok(ext), Ok(bytes)) = (self.extent(screens[0]), self.read(screens[0], 4)) {
-                    let _ = std::fs::write(path, &bytes);
-                    let _ = std::fs::write(format!("{path}.meta"), format!("{} {}", ext.0, ext.1));
-                }
-            }
-        }
         Ok(Some(Read { staging: None, extent: exts[0], serial }))
     }
 
@@ -5101,12 +5107,12 @@ void main() {{
         let scissor = vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (width - (x0 - x)).max(0) as u32, height: (height - (y0 - y)).max(0) as u32 } };
         let constant = job.blend.map_or([0.0; 4], |(_, color)| color.to_le_bytes().map(|c| c as f32 / 255.0));
         let cache = &mut self.recorder.cache;
-        if !self.fresh_uploads.is_empty() {
+        if !self.recorder.fresh_uploads.is_empty() {
             for &(texture, _) in &job.bound {
-                self.fresh_uploads.remove(&texture.0);
+                self.recorder.fresh_uploads.remove(&texture.0);
             }
             if let Some((texture, _)) = job.cube {
-                self.fresh_uploads.remove(&texture.0);
+                self.recorder.fresh_uploads.remove(&texture.0);
             }
         }
         let mut image_infos = [([vk::DescriptorImageInfo::default()], [vk::DescriptorImageInfo::default()]); 7];
@@ -5552,6 +5558,27 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scanout_rotates_and_filters_the_full_source() {
+        let mut e = VkExec::new().unwrap();
+        let mut image = |size| e.texture(vk::Format::R8G8B8A8_UNORM, size).unwrap();
+        let screens = [image((2, 4)), image((4, 8))];
+        let dests = [image((4, 2)), image((4, 2))];
+        for (i, tex) in screens.into_iter().enumerate() {
+            let data: Vec<_> = (0..(4 << i)).flat_map(|y| (0..(2 << i)).flat_map(move |x| [x * 20, y * 20, 7, 255])).collect();
+            e.upload(tex, &data).unwrap();
+        }
+        assert!(e.scanout_vop2(screens, dests, [(4, 2); 2], false).unwrap().is_some());
+        for (i, tex) in dests.into_iter().enumerate() {
+            let data = e.read(tex, 4).unwrap();
+            for (n, px) in data.chunks_exact(4).enumerate() {
+                let sample = |x| ((x << i) * 20 + 10 * i) as u8;
+                assert_eq!(px, [sample(1 - n / 4), sample(3 - n % 4), 7, 255]);
+            }
+        }
+    }
+
     fn pass_fixture(e: &mut VkExec) -> Handles {
         let size = (SIZE as u32, SIZE as u32);
         let color = e.texture(vk::Format::R8G8B8A8_UNORM, size).unwrap();
@@ -5605,13 +5632,27 @@ mod tests {
         let src = e.reserve_texture();
         e.make_image(src, vk::Format::R8G8B8A8_UNORM, (8, 8), 1, false, Default::default(), false).unwrap();
         e.upload(src, &[17; 256]).unwrap();
-        assert!(e.recorder.upload.is_some() && e.fresh_uploads.contains(&src.0));
+        assert!(e.recorder.upload.is_some() && e.recorder.fresh_uploads.contains(&src.0));
         e.copy_rects(src, saved, &[[0, 0, 0, 0, 8, 8]]).unwrap();
-        assert!(!e.fresh_uploads.contains(&src.0));
+        assert!(!e.recorder.fresh_uploads.contains(&src.0));
         e.submit(jobs(h).remove(0)).unwrap();
         e.upload(src, &[29; 256]).unwrap();
         assert_eq!(e.read(saved, 4).unwrap(), [17; 256]);
         assert_eq!(e.read(src, 4).unwrap(), [29; 256]);
+    }
+
+    #[test]
+    fn direct_pass_closure_expires_upload_eligibility() {
+        let mut e = VkExec::new().unwrap();
+        let h = pass_fixture(&mut e);
+        e.submit(jobs(h).remove(0)).unwrap();
+        let src = e.reserve_texture();
+        e.make_image(src, vk::Format::R8G8B8A8_UNORM, (8, 8), 1, false, Default::default(), false).unwrap();
+        e.upload(src, &[11; 256]).unwrap();
+        assert!(e.recorder.fresh_uploads.contains(&src.0));
+        e.recorder.end_3d_pass(&e.device, line!());
+        assert!(e.recorder.fresh_uploads.is_empty());
+        assert_eq!(e.read(src, 4).unwrap(), [11; 256]);
     }
 
     #[test]

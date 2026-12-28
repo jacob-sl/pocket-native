@@ -101,8 +101,6 @@ pub(super) struct DrmEventContext {
     pub(super) version: i32,
     pub(super) vblank_handler: Option<FlipHandler>,
     pub(super) page_flip_handler: Option<FlipHandler>,
-    #[cfg(all(feature = "vulkan", target_os = "linux"))]
-    pub(super) page_flip_handler2: Option<extern "C" fn(i32, u32, u32, u32, u32, *mut c_void)>,
 }
 
 /// the panel's refresh count and the time of it, in microseconds of the
@@ -683,11 +681,9 @@ impl Kms {
         // SAFETY: as in open, on the descriptor and buffers this holds
         unsafe {
             let mut context = DrmEventContext {
-                version: if cfg!(all(feature = "vulkan", target_os = "linux")) { 3 } else { 2 },
+                version: 2,
                 vblank_handler: None,
                 page_flip_handler: Some(flipped),
-                #[cfg(all(feature = "vulkan", target_os = "linux"))]
-                page_flip_handler2: Some(scan::event),
             };
             let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
             // both panels' flips, when there are two
@@ -731,13 +727,9 @@ impl Kms {
             if FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed) & wanted != wanted
                 && (matches!(pending, Front::Direct { .. }) || matches!(self.shown, Some(Front::Direct { .. })))
             {
-                scan::deactivate(self);
-                self.scan.disabled = true;
-                if matches!(pending, Front::Gbm(_)) {
-                    self.shown = Some(pending);
-                }
-                log::error!("VOP2 missing dual KMS event, reverting to GLES");
-                return Ok(());
+                // Retain both fronts if the driver has not completed the flip.
+                self.pending = Some(pending);
+                return Err("VOP2 flip still pending".into());
             }
             if let Some(Front::Gbm(bo)) = self.shown.replace(pending) {
                 call!(self.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), self.surface, bo);
@@ -770,7 +762,7 @@ impl Kms {
     pub(super) fn flip(&mut self, frames: u32) -> Result<(), String> {
         let paced = self.pace(frames)?;
         #[cfg(all(feature = "vulkan", target_os = "linux"))]
-        scan::deactivate(self);
+        scan::deactivate(self)?;
         // SAFETY: as in open, the buffer object is the surface's front one
         unsafe {
             let bo = call!(self.gbm, "gbm_surface_lock_front_buffer", fn(*mut c_void) -> *mut c_void, self.surface);

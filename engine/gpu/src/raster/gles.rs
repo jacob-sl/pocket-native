@@ -2420,7 +2420,11 @@ fn show_late(gl: GlRef) {
         #[cfg(target_os = "linux")]
         if let Some((slot, read, overlay)) = late.direct {
             let frames = if late.presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 { 1 } else { late.frames };
-            match vk::confirmed(&read).and_then(|_| display::scan::flip(gl, slot, overlay, frames)) {
+            match vk::confirmed(&read).and_then(|_| display::scan::flip(gl, slot.clone(), overlay, frames))
+                .or_else(|error| {
+                    log::warn!("direct flip failed, showing the same frame with GLES: {error}");
+                    display::scan::fallback(gl, &slot, late.parts, frames)
+                }) {
                 Ok(()) => { SHOWN.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
                 Err(e) => log::error!("VOP2 direct flip failed: {e}"),
             }
@@ -4174,9 +4178,6 @@ impl Gles {
                 return None;
             }
             if piece.2 > at {
-                if self.scaled() && !self.quarters.is_multiple_of(4) {
-                    return None;
-                }
                 whole.push((None, 0, at, piece.2));
             }
             if piece.0.is_some() {
@@ -4801,7 +4802,6 @@ impl Gles {
             return Ok(copy);
         }
         let q = self.quarters;
-        let scale = (q / 4).max(1) as usize;
         let decoded: Vec<(u32, u32, u32, u32, Vec<u8>)> = if already_copied && unchanged {
             Vec::new()
         } else {
@@ -4827,7 +4827,7 @@ impl Gles {
                     tile_rects.push((0, ty, to - cur, 1i64));
                 }
                 for (tx0, ty0, tw, th) in tile_rects {
-                    let (pw, ph) = ((tw as usize) * 8 * scale, (th as usize) * 8 * scale);
+                    let (pw, ph) = ((tw as usize) * 8, (th as usize) * 8);
                     let mut out = vec![0u8; pw * ph * 4];
                     for dy in 0..th {
                         for dx in 0..tw {
@@ -4837,25 +4837,20 @@ impl Gles {
                                 for lx in 0u32..8 {
                                     let at = t_off + pixel_offset(true, lx, ly, 8, 4);
                                     let px = ColorFormat::Rgba8.decode(&bytes[at..at + 4]);
-                                    let base_x = ((dx as usize) * 8 + lx as usize) * scale;
-                                    let base_y = ((dy as usize) * 8 + ly as usize) * scale;
-                                    for sy in 0..scale {
-                                        let row_o = (base_y + sy) * pw + base_x;
-                                        for sx in 0..scale {
-                                            let o = (row_o + sx) * 4;
-                                            out[o..o + 4].copy_from_slice(&px);
-                                        }
-                                    }
+                                    let x = dx as usize * 8 + lx as usize;
+                                    let y = dy as usize * 8 + ly as usize;
+                                    let o = (y * pw + x) * 4;
+                                    out[o..o + 4].copy_from_slice(&px);
                                 }
                             }
                         }
                     }
                     out_rects.push((
-                        (tx0 as u32) * 8 * (scale as u32),
-                        (ty0 as u32) * 8 * (scale as u32),
-                        pw as u32,
-                        ph as u32,
-                        out,
+                        (tx0 as u32) * 2 * q,
+                        (ty0 as u32) * 2 * q,
+                        pw as u32 * q / 4,
+                        ph as u32 * q / 4,
+                        enlarged(out, pw as u32, (q, q)),
                     ));
                 }
             }
@@ -10066,6 +10061,20 @@ mod tests {
 
     /// a program the driver turned down is remembered beside its saved
     /// copy, and the next build of it is turned down without the driver.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn failed_worker_build_is_never_published() {
+        let mut gpu = Gles::new().unwrap();
+        let key = ([0; FRAGMENT_CONSTANTS], false, Vec::new(), 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        gpu.building_modules.insert(key.clone(), (7, rx));
+        tx.send(Err("worker build failed".to_owned())).unwrap();
+        gpu.finish_modules();
+        assert!(!gpu.programs.contains_key(&key));
+        assert!(gpu.building_modules.is_empty());
+        assert!(gpu.retried.contains(&key) && gpu.spirv_ready.contains(&key));
+    }
+
     #[test]
     fn a_program_the_driver_turned_down_is_not_built_again() {
         let gles = match Gles::new() {

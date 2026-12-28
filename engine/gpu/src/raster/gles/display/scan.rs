@@ -1,34 +1,14 @@
 // RK3568 VOP2 hardware-scaled direct scanout for RG DS Plus.
-// Uses Esmart0 (plane 47) + Esmart1 (plane 53) with XB24 (RGBA8) buffers at
-// native rendered resolution (e.g. 800x480 + 640x480 at 2x), letting VOP2
-// scale 800x480 -> 1024x614 (top) and 640x480 -> 1024x768 (bottom) in hardware.
+// Only use idle overlays which pass an atomic scaling test on these CRTCs.
 use super::*;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
-static TOP: AtomicU32 = AtomicU32::new(0);
-static BOTTOM: AtomicU32 = AtomicU32::new(0);
-
-const OVERLAY_PLANES: [u32; 2] = [47, 53]; // Esmart0, Esmart1
-const PRIMARY_PLANES: [u32; 2] = [35, 41]; // Smart0, Smart1
 const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
 const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
-
-pub(super) extern "C" fn event(fd: i32, seq: u32, sec: u32, us: u32, crtc: u32, data: *mut c_void) {
-    let tag = if data.addr() != 3 {
-        data.addr()
-    } else if crtc == TOP.load(Relaxed) {
-        1
-    } else if crtc == BOTTOM.load(Relaxed) {
-        2
-    } else {
-        return;
-    };
-    flipped(fd, seq, sec, us, std::ptr::without_provenance_mut(tag));
-}
 
 #[derive(Clone, Copy)]
 struct PlaneProps {
@@ -46,6 +26,9 @@ struct PlaneProps {
 }
 
 pub(in super::super) struct Slot {
+    drm: &'static libloading::Library,
+    fd: i32,
+    bgr: bool,
     top_fb: u32,
     bot_fb: u32,
     top_tex: glow::Texture,
@@ -54,14 +37,29 @@ pub(in super::super) struct Slot {
     bot_ext: (u32, u32),
 }
 
+// The pool, the GPU queue, and both CRTC fronts hold independent references.
+// Only the display thread releases the last reference.
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let _: Result<(), String> = (|| unsafe {
+            for fb in [self.top_fb, self.bot_fb] {
+                call!(self.drm, "drmModeRmFB", fn(i32, u32) -> i32, self.fd, fb);
+            }
+            Ok(())
+        })();
+        vk::retire_scanout([self.top_tex, self.bot_tex]);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pool {
     slots: Vec<Arc<Slot>>,
+    // A failed second commit leaves the previous bottom buffer on screen.
+    bottom: Option<Arc<Slot>>,
     overlays: Option<[PlaneProps; 2]>,
     top_primary: Option<(u32, u32)>, // (plane_id, fb_id_prop)
     black_fb: u32,
     bar_hash: Option<u64>,
-    bar_fb: u32,
     bar_bo: Option<*mut c_void>,
     retiring_bar_bo: Option<*mut c_void>,
     bgr_swizzle: bool,
@@ -251,11 +249,15 @@ unsafe fn allocate_slot(k: &Kms, top_ext: (u32, u32), bot_ext: (u32, u32), fourc
     let (bot_fb, bot_tex) = match alloc_dumb_fb(k, bot_ext.0, bot_ext.1, fourcc, true) {
         Ok(ok) => ok,
         Err(e) => {
+            vk::retire_scanout([top_tex.expect("exported")]);
             call!(k.drm, "drmModeRmFB", fn(i32, u32) -> i32, k.fd, top_fb);
             return Err(e);
         }
     };
     Ok(Slot {
+        drm: k.drm,
+        fd: k.fd,
+        bgr: fourcc == DRM_FORMAT_XRGB8888,
         top_fb,
         bot_fb,
         top_tex: top_tex.expect("exported"),
@@ -291,7 +293,7 @@ unsafe fn query_plane_props(k: &Kms, id: u32) -> Result<(PlaneProps, u32, u64), 
         crtc_h: 0,
     };
     let mut cur_crtc = 0u32;
-    let mut ptype = 0u64;
+    let mut ptype = u64::MAX;
     for i in 0..(*obj).count_props as usize {
         let prop = call!(
             k.drm,
@@ -321,6 +323,54 @@ unsafe fn query_plane_props(k: &Kms, id: u32) -> Result<(PlaneProps, u32, u64), 
     }
     call!(k.drm, "drmModeFreeObjectProperties", fn(*mut DrmModeObjectProperties) -> (), obj);
     Ok((p, cur_crtc, ptype))
+}
+
+// drmModePlaneRes. The atomic tests below check the actual CRTC routes,
+// framebuffer format and scaling limits instead of relying on plane numbers.
+#[repr(C)]
+struct PlaneRes {
+    count: u32,
+    ids: *const u32,
+}
+
+unsafe fn discover(k: &Kms, slot: &Slot, bottom: u32, black: u32) -> Result<([PlaneProps; 2], (u32, u32)), String> {
+    let res = call!(k.drm, "drmModeGetPlaneResources", fn(i32) -> *mut PlaneRes, k.fd);
+    if res.is_null() {
+        return Err("no DRM planes".into());
+    }
+    let mut primary = None;
+    let mut overlays = Vec::new();
+    for i in 0..(*res).count as usize {
+        let id = *(*res).ids.add(i);
+        match query_plane_props(k, id) {
+            Ok((p, crtc, 1)) if crtc == k.crtc && p.fb_id != 0 => primary = Some((id, p.fb_id)),
+            Ok((p, 0, 0)) if p.fb_id != 0 && p.src_w != 0 => overlays.push(p),
+            _ => {}
+        }
+    }
+    call!(k.drm, "drmModeFreePlaneResources", fn(*mut PlaneRes) -> (), res);
+    let (id, prop) = primary.ok_or("no active top primary")?;
+    let mut busy = false;
+    for &top in &overlays {
+        let rc = commit_panel(k, top, k.crtc, slot.top_fb, slot.top_ext, [0, 77, 1024, 614],
+            Some((id, prop, black)), DRM_MODE_ATOMIC_TEST_ONLY, 0)?;
+        busy |= rc == -libc::EBUSY;
+        if rc != 0 {
+            continue;
+        }
+        for &bot in &overlays {
+            if bot.id == top.id {
+                continue;
+            }
+            let rc = commit_panel(k, bot, bottom, slot.bot_fb, slot.bot_ext, [0, 0, 1024, 768],
+                None, DRM_MODE_ATOMIC_TEST_ONLY, 0)?;
+            if rc == 0 {
+                return Ok(([top, bot], (id, prop)));
+            }
+            busy |= rc == -libc::EBUSY;
+        }
+    }
+    Err(if busy { "busy" } else { "no compatible scaling overlays" }.into())
 }
 
 unsafe fn add_overlay_props(
@@ -392,15 +442,16 @@ unsafe fn commit_panel(
             }
         }
         add_overlay_props(k, req, overlay, crtc, fb, src, dst)?;
-        let rc = call!(
-            k.drm,
-            "drmModeAtomicCommit",
-            fn(i32, *mut c_void, u32, *mut c_void) -> i32,
-            k.fd,
-            req,
-            flags,
-            std::ptr::without_provenance_mut(tag)
-        );
+        let commit = |flags| -> Result<i32, String> {
+            let rc = call!(k.drm, "drmModeAtomicCommit", fn(i32, *mut c_void, u32, *mut c_void) -> i32,
+                k.fd, req, flags, std::ptr::without_provenance_mut(tag));
+            Ok(if rc == -1 { -std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO) } else { rc })
+        };
+        let mut rc = commit(flags)?;
+        if rc == -libc::EBUSY && flags & DRM_MODE_ATOMIC_NONBLOCK != 0 {
+            // Retry this very framebuffer, allowing KMS to wait for the previous flip.
+            rc = commit(flags & !DRM_MODE_ATOMIC_NONBLOCK)?;
+        }
         Ok(rc)
     })();
     call!(k.drm, "drmModeAtomicFree", fn(*mut c_void) -> (), req);
@@ -408,55 +459,64 @@ unsafe fn commit_panel(
 }
 
 /// Disable Esmart0/1 overlays synchronously so GLES primary planes are visible cleanly.
-pub(super) fn deactivate(k: &mut Kms) {
-    release_retiring_bar(k);
-    k.scan.bar_hash = None;
-    k.scan.bar_fb = 0;
-    if let Some(bo) = k.scan.bar_bo.take() {
-        if matches!(k.shown, Some(Front::Gbm(_))) {
-            let _: Result<(), String> = (|| unsafe {
-                call!(k.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), k.surface, bo);
-                Ok(())
-            })();
-        } else {
-            // Keep bar_bo pinned in k.shown until the next GLES flip retires it.
-            k.shown = Some(Front::Gbm(bo));
-        }
-    }
+pub(super) fn deactivate(k: &mut Kms) -> Result<(), String> {
     if !k.scan.overlay_active {
-        return;
+        return Ok(());
+    }
+    let overlays = k.scan.overlays.ok_or("missing active overlays")?;
+    unsafe {
+        let req = call!(k.drm, "drmModeAtomicAlloc", fn() -> *mut c_void,);
+        if req.is_null() {
+            return Err("atomic allocation failed".into());
+        }
+        let result = (|| {
+            for p in overlays {
+                for prop in [p.fb_id, p.crtc_id] {
+                    if call!(k.drm, "drmModeAtomicAddProperty", fn(*mut c_void, u32, u32, u64) -> i32, req, p.id, prop, 0) < 0 {
+                        return Err("could not unset overlay".to_owned());
+                    }
+                }
+            }
+            if call!(k.drm, "drmModeAtomicCommit", fn(i32, *mut c_void, u32, *mut c_void) -> i32, k.fd, req, 0, std::ptr::null_mut()) != 0 {
+                return Err("could not disable overlays".to_owned());
+            }
+            Ok(())
+        })();
+        call!(k.drm, "drmModeAtomicFree", fn(*mut c_void) -> (), req);
+        result?;
     }
     k.scan.overlay_active = false;
-    let Some(overlays) = k.scan.overlays else { return };
-    let _: Result<(), String> = (|| unsafe {
-        let req = call!(k.drm, "drmModeAtomicAlloc", fn() -> *mut c_void,);
-        if req.is_null() { return Ok(()); }
-        for p in overlays {
-            let _ = call!(k.drm, "drmModeAtomicAddProperty", fn(*mut c_void, u32, u32, u64) -> i32, req, p.id, p.fb_id, 0);
-            let _ = call!(k.drm, "drmModeAtomicAddProperty", fn(*mut c_void, u32, u32, u64) -> i32, req, p.id, p.crtc_id, 0);
-        }
-        let _ = call!(k.drm, "drmModeAtomicCommit", fn(i32, *mut c_void, u32, *mut c_void) -> i32, k.fd, req, 0, std::ptr::null_mut());
-        call!(k.drm, "drmModeAtomicFree", fn(*mut c_void) -> (), req);
-        Ok(())
-    })();
+    k.scan.bottom = None;
+    release_retiring_bar(k);
+    k.scan.bar_hash = None;
+    if let Some(bo) = k.scan.bar_bo.take() {
+        k.shown = Some(Front::Gbm(bo));
+    }
+    Ok(())
 }
 
 fn acquire(k: &mut Kms, top_ext: (u32, u32), bot_ext: (u32, u32)) -> Result<Option<(Arc<Slot>, bool)>, String> {
     if k.scan.disabled {
         return Ok(None);
     }
-    // If resolution changed, retire existing slots and allocate for new size.
-    if k.scan.slots.first().is_some_and(|s| s.top_ext != top_ext || s.bot_ext != bot_ext) {
-        k.settle()?;
-        deactivate(k);
-        k.scan.slots.clear();
+    if !k.set {
+        return Ok(None);
     }
-    if let Some(slot) = k.scan.slots.iter().find(|s| Arc::strong_count(s) == 1) {
-        return Ok(Some((slot.clone(), k.scan.bgr_swizzle)));
-    }
-    if k.scan.slots.len() >= 3 {
+    // Sizes can alternate while old slots are queued or still scanning out.
+    // Keep those alive until both flips retire, never blank the planes here.
+    let compatible = |s: &Slot| s.top_ext == top_ext && s.bot_ext == bot_ext;
+    for attempt in 0..2 {
+        k.scan.slots.retain(|s| compatible(s) || Arc::strong_count(s) > 1);
+        if let Some(slot) = k.scan.slots.iter().find(|s| compatible(s) && Arc::strong_count(s) == 1) {
+            return Ok(Some((slot.clone(), slot.bgr)));
+        }
+        if k.scan.slots.len() < 3 {
+            break;
+        }
+        if attempt == 1 {
+            return Ok(None);
+        }
         k.settle()?;
-        return Ok(k.scan.slots.iter().find(|s| Arc::strong_count(s) == 1).map(|s| (s.clone(), k.scan.bgr_swizzle)));
     }
     let avail = std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -471,37 +531,23 @@ fn acquire(k: &mut Kms, top_ext: (u32, u32), bot_ext: (u32, u32)) -> Result<Opti
         })
         .unwrap_or(0);
     if avail < 196 * 1024 {
-        return Err(format!("only {avail} KiB available"));
+        return Ok(None);
     }
     unsafe {
         if k.scan.overlays.is_none() {
             k.settle()?;
-            let bottom = k.second.ok_or("no bottom CRTC")?.0;
+            if k.second.is_none() {
+                return Ok(None);
+            }
             if call!(k.drm, "drmSetClientCap", fn(i32, u64, u64) -> i32, k.fd, 2, 1) != 0 {
                 return Err("UNIVERSAL_PLANES unavailable".into());
             }
             if call!(k.drm, "drmSetClientCap", fn(i32, u64, u64) -> i32, k.fd, 3, 1) != 0 {
                 return Err("ATOMIC KMS unavailable".into());
             }
-            let (ov0, _, t0) = query_plane_props(k, OVERLAY_PLANES[0])?;
-            let (ov1, _, t1) = query_plane_props(k, OVERLAY_PLANES[1])?;
-            if t0 != 0 || t1 != 0 || ov0.fb_id == 0 || ov1.fb_id == 0 || ov0.src_w == 0 || ov1.src_w == 0 {
-                return Err("unexpected Esmart overlay properties".into());
+            if k.scan.black_fb == 0 {
+                k.scan.black_fb = alloc_dumb_fb(k, 1024, 768, DRM_FORMAT_XRGB8888, false)?.0;
             }
-            let mut top_prim = None;
-            for pid in PRIMARY_PLANES {
-                if let Ok((pp, cur_crtc, ptype)) = query_plane_props(k, pid) {
-                    if ptype == 1 && cur_crtc == k.crtc && pp.fb_id != 0 {
-                        top_prim = Some((pid, pp.fb_id));
-                    }
-                }
-            }
-            let (black_fb, _) = alloc_dumb_fb(k, 1024, 768, DRM_FORMAT_XRGB8888, false)?;
-            k.scan.overlays = Some([ov0, ov1]);
-            k.scan.top_primary = top_prim;
-            k.scan.black_fb = black_fb;
-            TOP.store(k.crtc, Relaxed);
-            BOTTOM.store(bottom, Relaxed);
         }
         let fourcc = if k.scan.bgr_swizzle { DRM_FORMAT_XRGB8888 } else { DRM_FORMAT_XBGR8888 };
         let slot = match allocate_slot(k, top_ext, bot_ext, fourcc) {
@@ -512,16 +558,14 @@ fn acquire(k: &mut Kms, top_ext: (u32, u32), bot_ext: (u32, u32)) -> Result<Opti
             }
             Err(e) => return Err(e),
         };
-        if k.scan.slots.is_empty() {
-            let overlays = k.scan.overlays.expect("initialized");
+        if k.scan.overlays.is_none() {
             let bottom = k.second.ok_or("no bottom CRTC")?.0;
-            let pblack = k.scan.top_primary.map(|(pid, fbp)| (pid, fbp, k.scan.black_fb));
-            let rc0 = commit_panel(k, overlays[0], k.crtc, slot.top_fb, slot.top_ext, [0, 77, 1024, 614], pblack, DRM_MODE_ATOMIC_TEST_ONLY, 0)?;
-            let rc1 = commit_panel(k, overlays[1], bottom, slot.bot_fb, slot.bot_ext, [0, 0, 1024, 768], None, DRM_MODE_ATOMIC_TEST_ONLY, 0)?;
-            if rc0 != 0 || rc1 != 0 {
-                return Err(format!("VOP2 Esmart TEST_ONLY failed: top={rc0} bot={rc1}"));
-            }
-            log::info!("VOP2 Esmart0/1 hardware-scaled scanout verified ({}x{}->1024x614, {}x{}->1024x768, bgr={})", top_ext.0, top_ext.1, bot_ext.0, bot_ext.1, k.scan.bgr_swizzle);
+            let (overlays, primary) = match discover(k, &slot, bottom, k.scan.black_fb) {
+                Err(e) if e == "busy" => return Ok(None),
+                other => other?,
+            };
+            k.scan.overlays = Some(overlays);
+            k.scan.top_primary = Some(primary);
         }
         k.scan.slots.push(slot.clone());
         Ok(Some((slot, k.scan.bgr_swizzle)))
@@ -557,10 +601,15 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, 
                 let n = !*top as usize;
                 if fit.area(*area) != [[0, 77, 1024, 614], [0, 768, 1024, 768]][n]
                     || screen[0] <= 0 || screen[1] <= 0
+                    || screen[2] != screen[0] || screen[3] != 0
                 {
                     return None;
                 }
-                screens[n] = Some((*texture, (screen[0] as u32, screen[1] as u32)));
+                let (w, h) = (screen[0] as u32, screen[1] as u32);
+                if vk(|v| v.extent(*texture)).ok()? != (h, w) {
+                    return None;
+                }
+                screens[n] = Some((*texture, (w.min(1024), h.min([614, 768][n]))));
             }
             Part::Overlay(ov) if overlay.is_none() && is_letterbox_overlay(ov, fit, layout) => {
                 overlay = Some(ov.clone());
@@ -596,7 +645,6 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, 
             Err(e) => {
                 log::warn!("VOP2 scanout reverting to GLES: {e}");
                 crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "vop2_err msg={e}"); });
-                deactivate(k);
                 k.scan.disabled = true;
                 None
             }
@@ -623,7 +671,7 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
                     let h = overlay_hash(ov);
                     let dirty = !k.scan.overlay_active
                         || k.scan.bar_hash != Some(h)
-                        || ov.textures.iter().any(|t| t.offset.is_some())
+                        || !ov.textures.is_empty()
                         || !ov.free.is_empty();
                     (paced, dirty, Some(h))
                 }
@@ -660,41 +708,38 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
         };
         let overlays = k.scan.overlays.ok_or("no VOP2 overlays")?;
         let bottom = k.second.ok_or("no bottom CRTC")?.0;
-        let primary_update = if need_bar_draw {
-            let (bo, fb) = unsafe { lock_bar_fb(k)? };
-            if let Some(old) = k.scan.bar_bo.replace(bo) {
-                k.scan.retiring_bar_bo = Some(old);
-            }
-            k.scan.bar_fb = fb;
-            k.scan.bar_hash = bar_hash;
-            k.scan.top_primary.map(|(pid, fbp)| (pid, fbp, fb))
-        } else if overlay.is_none() && (!k.scan.overlay_active || k.scan.bar_bo.is_some()) {
-            if let Some(old) = k.scan.bar_bo.take() {
-                k.scan.retiring_bar_bo = Some(old);
-            }
-            k.scan.bar_fb = 0;
-            k.scan.bar_hash = None;
-            k.scan.top_primary.map(|(pid, fbp)| (pid, fbp, k.scan.black_fb))
-        } else {
-            None
-        };
+        let bar = if need_bar_draw { Some(unsafe { lock_bar_fb(k)? }) } else { None };
+        let update = need_bar_draw || (overlay.is_none() && (!k.scan.overlay_active || k.scan.bar_bo.is_some()));
+        let primary_update = k.scan.top_primary.filter(|_| update)
+            .map(|(id, prop)| (id, prop, bar.map_or(k.scan.black_fb, |(_, fb)| fb)));
         FLIPS_SEEN.store(0, Relaxed);
         let flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
         // Independent per-CRTC non-blocking atomic commits (avoids dual-DSI lockstep 4-refresh tail)
-        let rc_top = unsafe { commit_panel(k, overlays[0], k.crtc, slot.top_fb, slot.top_ext, [0, 77, 1024, 614], primary_update, flags, 1)? };
-        if rc_top != 0 {
-            deactivate(k);
-            k.scan.disabled = true;
-            return Err(format!("VOP2 top commit failed: {rc_top}"));
+        let rc_top = unsafe { commit_panel(k, overlays[0], k.crtc, slot.top_fb, slot.top_ext, [0, 77, 1024, 614], primary_update, flags, 1) };
+        if !matches!(rc_top, Ok(0)) {
+            if let Some((bo, _)) = bar {
+                k.scan.retiring_bar_bo = Some(bo);
+                release_retiring_bar(k);
+            }
+            k.scan.disabled = !matches!(rc_top, Ok(rc) if rc == -libc::EBUSY);
+            return Err(format!("VOP2 top commit failed: {rc_top:?}"));
         }
-        let rc_bot = unsafe { commit_panel(k, overlays[1], bottom, slot.bot_fb, slot.bot_ext, [0, 0, 1024, 768], None, flags, 2)? };
-        if rc_bot != 0 {
-            // Bottom DSI panel was still busy (same resilience as Kms::flip): don't stall!
-            FLIPS_SEEN.fetch_or(2, Relaxed);
+        if update {
+            k.scan.retiring_bar_bo = k.scan.bar_bo.take();
+            k.scan.bar_bo = bar.map(|(bo, _)| bo);
+            k.scan.bar_hash = bar_hash;
         }
         k.scan.overlay_active = true;
         k.asked = if paced { 0 } else { monotonic_micros() };
-        k.pending = Some(Front::Direct { _slot: slot });
+        k.pending = Some(Front::Direct { _slot: slot.clone() });
+        let rc_bot = unsafe { commit_panel(k, overlays[1], bottom, slot.bot_fb, slot.bot_ext, [0, 0, 1024, 768], None, flags, 2) };
+        if !matches!(rc_bot, Ok(0)) {
+            FLIPS_SEEN.fetch_or(2, Relaxed);
+            k.scan.disabled = !matches!(rc_bot, Ok(rc) if rc == -libc::EBUSY);
+            // Keep bottom pinned through the top event and GLES takeover.
+            return Err(format!("VOP2 bottom commit failed: {rc_bot:?}"));
+        }
+        k.scan.bottom = Some(slot);
         let us = crate::prof::now_us().saturating_sub(start);
         crate::prof::event(|s| {
             use std::fmt::Write;
@@ -703,4 +748,22 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
         crate::prof::snapshot_fdinfo();
         Ok(())
     })
+}
+
+// After a late KMS failure the original game textures may already have
+// changed. Present the completed, upright DMA-BUFs through GLES instead.
+pub(in super::super) fn fallback(gl: GlRef, slot: &Slot, mut parts: Vec<Part>, frames: u32) -> Result<(), String> {
+    for part in &mut parts {
+        if let Part::Surface { top, area, smooth, .. } = *part {
+            let (texture, (width, height)) = if top { (slot.top_tex, slot.top_ext) } else { (slot.bot_tex, slot.bot_ext) };
+            let mut pixels = vk(|v| v.read(texture, 4))?;
+            if slot.bgr {
+                for px in pixels.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
+            *part = Part::Pixels { index: !top as usize, pixels, width, height, area, smooth };
+        }
+    }
+    show(gl, parts, frames)
 }
