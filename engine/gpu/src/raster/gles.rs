@@ -3470,6 +3470,8 @@ pub struct Gles {
     never_whole: rustc_hash::FxHashSet<VertexProgram>,
     /// programs whose SPIR-V a translator saved, made at the next draw
     spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
+    #[cfg(feature = "vulkan")]
+    building_modules: HashMap<ProgramKey, (u64, std::sync::mpsc::Receiver<Result<glow::Program, String>>)>,
     vertex_sources: HashMap<u64, String>,
     /// what each translation came from, for the manifest.
     vertex_inputs: HashMap<u64, (VertexProgram, Option<u64>, Option<u16>)>,
@@ -3719,6 +3721,8 @@ impl Gles {
                     _ => compiler,
                 },
                 spirv_ready: Default::default(),
+                #[cfg(feature = "vulkan")]
+                building_modules: Default::default(),
                 shades,
                 translated: Default::default(),
                 switch_variants: Default::default(),
@@ -5954,6 +5958,16 @@ impl Gles {
     /// making it, unless wait.
     fn program(&mut self, constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32], vertex: u64, wait: bool, inputs: Option<&dyn Fn() -> String>) -> Result<Option<glow::Program>, String> {
         let key = (*constants, writes_depth, lighting.to_vec(), vertex);
+        #[cfg(feature = "vulkan")]
+        if self.building_modules.contains_key(&key) {
+            if wait && !self.worker.here() {
+                self.worker.run_keeping(|| ());
+            }
+            self.finish_modules();
+            if self.building_modules.contains_key(&key) {
+                return Ok(None);
+            }
+        }
         if let Some(&program) = self.programs.get(&key) {
             if !self.precached.is_empty() && !self.preloading {
                 if let Some(setup) = self.precached.remove(&key) {
@@ -6071,13 +6085,12 @@ impl Gles {
         let was_ready = self.spirv_ready.contains(&key) as u8;
         let on_worker = self.worker.here() as u8;
         #[cfg(feature = "vulkan")]
-        if vulkan() && crate::prof::lm17b() && on_worker == 0 && was_ready != 0 {
+        if vulkan() && crate::prof::lm17b() && !wait && on_worker == 0 && was_ready != 0 && !self.retried.contains(&key) {
             let program = vk::reserve_program_id();
             self.spirv_ready.remove(&key);
-            self.programs.insert(key.clone(), program);
-            self.fingerprints.1.insert(program, fingerprint);
             let name = self.lines.get(&key).copied().or_else(|| self.note_program(&key));
-            self.cap_programs(&key);
+            let (done, result) = std::sync::mpsc::channel();
+            self.building_modules.insert(key, (fingerprint, result));
             let (v, f) = (compiled, fragment);
             self.worker.post_keeping(move || {
                 let bt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
@@ -6088,15 +6101,13 @@ impl Gles {
                     }
                     Ok(())
                 });
-                if let Err(e) = res {
-                    log::error!("lm17b async build_program_at failed: {e}");
-                }
+                let _ = done.send(res.map(|()| program));
                 if bt0 != 0 {
                     let us = crate::prof::now_us().saturating_sub(bt0);
                     crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "prog_build_async us={us}"); });
                 }
             });
-            return Ok(Some(program));
+            return Ok(None);
         }
         let bt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
         let build = |this: &mut Self| {
@@ -6263,9 +6274,42 @@ impl Gles {
         });
     }
 
+    // Publish only successful builds. A failure falls back to synchronous
+    // creation when the next draw requests this program.
+    #[cfg(feature = "vulkan")]
+    fn finish_modules(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let mut ready = Vec::new();
+        self.building_modules.retain(|key, (fingerprint, rx)| {
+            let result = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err("program worker stopped".to_owned()),
+                Ok(result) => result,
+            };
+            ready.push((key.clone(), *fingerprint, result));
+            false
+        });
+        for (key, fingerprint, result) in ready {
+            match result {
+                Ok(program) => {
+                    self.programs.insert(key.clone(), program);
+                    self.fingerprints.1.insert(program, fingerprint);
+                    self.cap_programs(&key);
+                }
+                Err(error) => {
+                    log::warn!("could not build Vulkan program: {error}");
+                    self.spirv_ready.insert(key.clone());
+                    self.retried.insert(key);
+                }
+            }
+        }
+    }
+
     /// takes up what the compiler thread finished, waiting for one when
     /// block.
     fn take_compiled(&mut self, block: bool) {
+        #[cfg(feature = "vulkan")]
+        self.finish_modules();
         let Some(compiler) = self.compiler.as_mut() else { return };
         let first = if block { compiler.done.recv().ok() } else { compiler.done.try_recv().ok() };
         // with none left to come, the precache list is still to be noted
@@ -7662,8 +7706,11 @@ impl Gles {
         // the system near killing the program for its memory, on a handheld
         // whose driver keeps what each new shader took: Miku on an RG DS
         // Plus climbed to 740 MiB over a few songs
-        if flushes.is_multiple_of(120) && self.room_made.is_none_or(|at| flushes - at > self.room_wait) {
-            if let Some((available, low)) = memory_available_mib().filter(|&(mib, low)| mib < low) {
+        if flushes.is_multiple_of(120) {
+            if let Some((available, low)) = memory_available_mib().filter(|&(mib, low)| {
+                mib < low && (self.room_made.is_none_or(|at| flushes - at > self.room_wait)
+                    || (self.room_left >= 175 && mib < 175))
+            }) {
                 // the driver keeping what it took, a purge gives little back,
                 // and one every few seconds is a hitch every few seconds. next
                 // to nothing left, it's that or the system ending the game
@@ -7792,7 +7839,7 @@ impl Gles {
                 }
             }
             #[cfg(feature = "vulkan")]
-            if vulkan() {
+            if vulkan() && !gentle {
                 let _ = vk(|vk| -> Result<(), String> {
                     vk.purge_resident();
                     Ok(())
@@ -11410,7 +11457,7 @@ mod tests {
 
     #[cfg(feature = "vulkan")]
     #[test]
-    fn lm16_bottom_draw_matches_write_back_without_readbacks() {
+    fn lm16_adopt_bottom_matches_write_back_at_q4_q6_q8() {
         const BASE: u32 = 0x1f00_0000;
         const PREFIX: usize = 0x4b000;
         const WIDE: usize = 0x68000;
@@ -11427,9 +11474,10 @@ mod tests {
                 self.bytes[(addr - BASE) as usize..][..data.len()].copy_from_slice(data);
             }
         }
-        let run = |reference: bool, prefix_first: bool| {
+        let run = |reference: bool, prefix_first: bool, q: u32| {
             let mut gpu = strip_renderer();
-            assert_eq!(gpu.set_scale(2.0), 2.0);
+            let scale = q as f32 / 4.0;
+            assert_eq!(gpu.set_scale(scale), scale);
             let mut mem = Vram { bytes: vec![0xa5; WIDE], writes: Vec::new() };
             let rgba = Kind::Color(ColorFormat::Rgba8);
             let shape = (240, 320);
@@ -11437,7 +11485,8 @@ mod tests {
             let wide = gpu.surface_rows(&mut mem, BASE, (256, 416), rgba, true, None).unwrap();
             let linear = gpu.surface_rows(&mut mem, BASE, (128, 416), rgba, false, None).unwrap();
             let packed = gpu.surface_rows(&mut mem, BASE, (128, 416), Kind::Color(ColorFormat::Rgb8), false, None).unwrap();
-            gpu.resize_surface(wide, (4, 8)).unwrap();
+            gpu.resize_surface(wide, (4, q)).unwrap();
+            assert_eq!((gpu.surfaces[target].qx, gpu.surfaces[target].qy), (q, q));
             let mut expected = mem.bytes.clone();
             for (index, first, seed) in [(wide, 208, 7), (linear, 312, 23), (packed, 0, 41)] {
                 let s = &gpu.surfaces[index];
@@ -11499,7 +11548,7 @@ mod tests {
                 assert!(mem.bytes == expected);
             }
             let fb = gpu.framebuffer(Some(target), None).unwrap();
-            let pixels = read_drawn(&gpu, gpu.surfaces[target].texture, fb, (480, 640));
+            let pixels = read_drawn(&gpu, gpu.surfaces[target].texture, fb, (60 * q, 80 * q));
             if prefix_first {
                 // The left half changes only R (the last byte of ABGR).
                 for y in 0..320 {
@@ -11527,13 +11576,13 @@ mod tests {
             assert_eq!(mem.bytes.iter().zip(&expected).position(|(a, b)| a != b), None, "first wrong VRAM byte");
             (pixels, accelerated)
         };
-        for prefix_first in [false, true] {
-            let (reference, _) = run(true, prefix_first);
-            let (candidate, accelerated) = run(false, prefix_first);
+        for (q, prefix_first) in [(4, false), (4, true), (6, false), (6, true), (8, false), (8, true)] {
+            let (reference, _) = run(true, prefix_first, q);
+            let (candidate, accelerated) = run(false, prefix_first, q);
             assert_eq!(candidate.len(), reference.len());
-            assert_eq!(candidate.len(), 480 * 640 * 4);
+            assert_eq!(candidate.len(), (60 * q * 80 * q * 4) as usize);
             let diff = candidate.chunks_exact(4).zip(reference.chunks_exact(4)).filter(|(a, b)| a != b).count();
-            eprintln!("LM16 prefix_first={prefix_first} accelerated={accelerated} {diff} px differ");
+            assert_eq!(accelerated, vulkan() && vk::paints_enabled());
             assert_eq!(diff, 0);
         }
     }

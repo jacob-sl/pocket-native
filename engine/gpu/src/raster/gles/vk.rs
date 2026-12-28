@@ -563,6 +563,9 @@ impl Recorder {
                 } else if let Some(sem) = clock_sem {
                     device.device.destroy_semaphore(sem, None);
                 }
+                if let Some(up) = upload {
+                    self.spare.push(up);
+                }
                 return Err(vk_error("submit commands")(error));
             }
             let qsub_us = if qsub_t0 != 0 { crate::prof::now_us().saturating_sub(qsub_t0) } else { 0 };
@@ -732,7 +735,7 @@ pub(super) struct VkExec {
     fresh_uploads: HashSet<NonZeroU32>,
     /// a stage's module and the programs using it, by its source
     modules: HashMap<u64, (vk::ShaderModule, Option<vk::ShaderModule>, u32)>,
-    depth_pipelines: rustc_hash::FxHashMap<(u64, vk::RenderPass, [u8; 16], bool), vk::Pipeline>,
+    depth_pipelines: rustc_hash::FxHashMap<(u64, vk::RenderPass, [u8; 16], bool, bool), vk::Pipeline>,
     assemble_bottom_prog: Option<glow::Program>,
     passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
     /// the same passes starting with the colour or depth cleared
@@ -862,6 +865,7 @@ fn strip_vertex_varyings(words: &[u32]) -> Vec<u32> {
     }
     const OP_DECORATE: u32 = 71;
     const OP_VARIABLE: u32 = 59;
+    const OP_LOAD: u32 = 61;
     const OP_STORE: u32 = 62;
     const OP_ACCESS_CHAIN: u32 = 65;
     const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
@@ -919,6 +923,10 @@ fn strip_vertex_varyings(words: &[u32]) -> Vec<u32> {
     while i < words.len() {
         let wc = (words[i] >> 16) as usize;
         let op = words[i] & 0xFFFF;
+        // An output can also be scratch storage used to compute Position.
+        if op == OP_LOAD && wc >= 4 && derived.contains(&words[i + 3]) {
+            return words.to_vec();
+        }
         if !(op == OP_STORE && wc >= 2 && derived.contains(&words[i + 1])) {
             out.extend_from_slice(&words[i..i + wc]);
         }
@@ -952,8 +960,8 @@ uniform ivec4 params;
 layout(location = 0) out vec4 painted;
 void main() {
     ivec2 fp = ivec2(gl_FragCoord.xy);
-    int nx = (fp.x * 4) / params.y;
-    int ny_bot = (fp.y * 4) / params.z;
+    int nx = (fp.x * 4 + 2) / params.y;
+    int ny_bot = (fp.y * 4 + 2) / params.z;
     int y = 319 - ny_bot;
     int m = (nx & 1) | ((y & 1) << 1) | ((nx & 2) << 1) | ((y & 2) << 2) | ((nx & 4) << 2) | ((y & 4) << 3);
     int tile_idx = ((y >> 3) * 30 + (nx >> 3)) * 64 + m;
@@ -2413,6 +2421,8 @@ void main() {
     #[track_caller]
     fn end_pass(&mut self) -> Option<(NonZeroU32, NonZeroU32)> {
         let line = std::panic::Location::caller().line();
+        // A later upload must not move ahead of a read in this pass.
+        self.fresh_uploads.clear();
         if let Err(e) = self.flush_shadow_d32() {
             log::error!("flush_shadow_d32 failed in end_pass: {e}");
         }
@@ -2493,7 +2503,7 @@ void main() {
             }
             made => made?,
         };
-        if crate::prof::lm17a() && self.recorder.pass.is_some() && !attachment {
+        if (cfg!(test) || crate::prof::lm17a()) && self.recorder.pass.is_some() && !attachment {
             let up = self.recorder.upload_cmd(&self.device)?;
             self.device.transition(up, &mut image, vk::ImageLayout::GENERAL);
             self.fresh_uploads.insert(id.0);
@@ -2596,7 +2606,7 @@ void main() {
     }
 
     fn copy_in(&mut self, texture: glow::Texture, bytes: &[u8], regions: &mut [vk::BufferImageCopy]) -> Result<(), String> {
-        let use_upload = crate::prof::lm17a() && self.recorder.pass.is_some() && self.fresh_uploads.contains(&texture.0);
+        let use_upload = (cfg!(test) || crate::prof::lm17a()) && self.recorder.pass.is_some() && self.fresh_uploads.contains(&texture.0);
         if !use_upload {
             self.flush_clears(|pending| pending == texture.0);
             self.end_pass();
@@ -3094,6 +3104,9 @@ void main() {
                     if !self.held.is_empty() {
                         self.release()?;
                     }
+                    // Resolve the old owner before sharing or replacing its backing.
+                    self.flush_shadow_d32()?;
+                    self.fresh_uploads.clear();
                     self.flush_clears(|pending| pending == images[0].0);
                     self.clears.retain(|(pending, ..)| *pending != images[1].0);
                     self.recorder.end_3d_pass(&self.device, line!());
@@ -4145,13 +4158,13 @@ void main() {{
             let p = self.programs.get(&program_id).ok_or("no such program")?;
             (p.stages[0], p.inputs, p.vertex)
         };
-        let cache_key = (vkey, pass, key, has_color);
+        let use_dyn = has_color && self.device.dynamic3.is_some() && crate::prof::lm17c();
+        let cache_key = (vkey, pass, key, has_color, use_dyn);
         if let Some(&pipe) = self.depth_pipelines.get(&cache_key) {
             return Ok(pipe);
         }
         let vert_mod = self.modules.get(&vkey).and_then(|(_, pm, _)| *pm).unwrap_or(full_vert);
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..inputs]) };
-        let use_dyn = has_color && self.device.dynamic3.is_some() && crate::prof::lm17c();
         let baked = Baked {
             blend: None,
             color_mask: 0,
@@ -4177,7 +4190,7 @@ void main() {{
         dst_q: (u32, u32),
         sources: [(glow::Texture, (u32, u32), i32, i32, i32); 3],
     ) -> Result<bool, String> {
-        if !self.device.paints || self.painter.is_none() {
+        if !self.device.paints {
             return Ok(false);
         }
         let prog = match self.assemble_bottom_prog {
@@ -4188,8 +4201,7 @@ void main() {{
                 p
             }
         };
-        if !self.can_scissor_copy(prog) {
-            eprintln!("WARN: assemble_bottom_fast paint=None!");
+        if self.painter.is_none() || !self.can_scissor_copy(prog) {
             return Ok(false);
         }
         let sx = |x: i32| (x * dst_q.0 as i32) / 4;
@@ -5213,6 +5225,8 @@ void main() {{
                         (cwe.fp().cmd_set_color_write_enable_ext)(command, 1, &en);
                         cache.color_write_enable = Some(want_cwe);
                     }
+                } else {
+                    cache.color_write_enable = None;
                 }
             }
             if let Some(dyn3) = &device.dynamic3 {
@@ -5538,8 +5552,112 @@ mod tests {
         }
     }
 
+    fn pass_fixture(e: &mut VkExec) -> Handles {
+        let size = (SIZE as u32, SIZE as u32);
+        let color = e.texture(vk::Format::R8G8B8A8_UNORM, size).unwrap();
+        let depth = e.texture(e.device.depth_format(), size).unwrap();
+        let blank = e.texture(vk::Format::R8G8B8A8_UNORM, (1, 1)).unwrap();
+        e.upload(blank, &[255; 4]).unwrap();
+        let program = e.program(VERTEX_SOURCE, &fragments().0).unwrap();
+        let unused = glow::NativeVertexArray(NonZeroU32::new(1).unwrap());
+        e.clear(color, Kind::Color(ColorFormat::Rgba8), &[0; 4]);
+        e.clear(depth, Kind::Depth(4), &[255, 255, 255, 0]);
+        Handles {
+            framebuffer: e.target(color, Some(depth)).unwrap(),
+            modulate: program, textured: program, color, depth, blank, checker: blank,
+            sampler: e.sampler(false, false).unwrap(), vertex_array: unused, shaded_array: unused,
+        }
+    }
+
+    #[test]
+    fn color_depth_only_color_reissues_color_write_enable() {
+        let mut e = VkExec::new().unwrap();
+        let h = pass_fixture(&mut e);
+        let depth = e.reserve_framebuffer();
+        e.make_target(depth, None, Some(h.depth), None).unwrap();
+        e.submit(jobs(h).remove(0)).unwrap();
+        assert_eq!(e.recorder.cache.color_write_enable, Some(true));
+        let mut middle = jobs(h).remove(0);
+        middle.framebuffer = depth;
+        middle.targets[0] = None;
+        e.submit(middle).unwrap();
+        assert_eq!(e.recorder.cache.color_write_enable, None);
+        e.submit(jobs(h).remove(0)).unwrap();
+        assert_eq!(e.recorder.cache.color_write_enable, Some(true));
+        assert!(e.read(h.color, 4).unwrap().iter().any(|&x| x != 0));
+    }
+
+    #[test]
+    fn varying_read_through_access_chain_keeps_stores() {
+        let mut words = vec![0x0723_0203, 0, 0, 10, 0, 4 << 16 | 71, 2, 30, 0,
+            4 << 16 | 59, 1, 2, 3, 5 << 16 | 65, 1, 3, 2, 4, 3 << 16 | 62, 3, 5];
+        assert_eq!(strip_vertex_varyings(&words).len(), words.len() - 3);
+        words.extend([4 << 16 | 61, 1, 6, 3]);
+        assert_eq!(strip_vertex_varyings(&words), words);
+    }
+
+    #[test]
+    fn upload_cmd_does_not_reorder_a_later_write_before_copy() {
+        let mut e = VkExec::new().unwrap();
+        let h = pass_fixture(&mut e);
+        let saved = e.texture(vk::Format::R8G8B8A8_UNORM, (8, 8)).unwrap();
+        e.submit(jobs(h).remove(0)).unwrap();
+        let src = e.reserve_texture();
+        e.make_image(src, vk::Format::R8G8B8A8_UNORM, (8, 8), 1, false, Default::default(), false).unwrap();
+        e.upload(src, &[17; 256]).unwrap();
+        assert!(e.recorder.upload.is_some() && e.fresh_uploads.contains(&src.0));
+        e.copy_rects(src, saved, &[[0, 0, 0, 0, 8, 8]]).unwrap();
+        assert!(!e.fresh_uploads.contains(&src.0));
+        e.submit(jobs(h).remove(0)).unwrap();
+        e.upload(src, &[29; 256]).unwrap();
+        assert_eq!(e.read(saved, 4).unwrap(), [17; 256]);
+        assert_eq!(e.read(src, 4).unwrap(), [29; 256]);
+    }
+
+    #[test]
+    fn guard_apply_clears_drains_only_matching_held_clears() {
+        let mut e = VkExec::new().unwrap();
+        e.guarding = true;
+        let tex = e.texture(vk::Format::R8G8B8A8_UNORM, (1, 1)).unwrap();
+        let other = e.texture(vk::Format::R8G8B8A8_UNORM, (1, 1)).unwrap();
+        for only in [Some(tex), None] {
+            e.guard.holding = true;
+            e.guard.held.push(HeldOp::Clear { tex, kind: Kind::Color(ColorFormat::Rgba8), pixel: vec![4, 3, 2, 1] });
+            e.guard_apply_clears(Some(other));
+            assert_eq!(e.guard.held.len(), 1);
+            e.guard_apply_clears(only);
+            assert!(!e.guard.holding && e.guard.held.is_empty() && e.clears.is_empty());
+            assert_eq!(e.read(tex, 4).unwrap(), [1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn bottom_assembly_initializes_painter_on_first_use() {
+        let mut e = VkExec::new().unwrap();
+        assert!(e.painter.is_none());
+        let mut image = |w, h| e.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+        let dst = image(240, 320);
+        let src = [(image(128, 416), (4, 4), 0, 0, 624),
+            (image(128, 416), (4, 4), 1, 624, 832), (image(256, 416), (4, 4), 2, 832, 1200)];
+        for (tex, ..) in src {
+            e.clear(tex, Kind::Color(ColorFormat::Rgba8), &[63; 4]);
+        }
+        assert!(e.assemble_bottom_fast(dst, (4, 4), src).unwrap());
+        assert!(e.painter.is_some());
+        assert!(e.read(dst, 4).unwrap().iter().all(|&x| x == 63));
+    }
+
     #[test]
     fn shadow_d32_matches_cas_bit_for_bit() {
+        compare_shadow(false);
+    }
+
+    #[test]
+    fn shadow_d32_resolves_before_identity_cow() {
+        compare_shadow(true);
+    }
+
+    fn compare_shadow(transfer: bool) {
         let probe = match VkExec::new() {
             Ok(exec) => exec,
             Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
@@ -5614,6 +5732,8 @@ mod tests {
                 // PICA RGBA8 byte order: [A, B, G, R] -> R=0xC0, G=0x12, B=0x34, A=0x7F
                 e.clear(sh, Kind::Color(ColorFormat::Rgba8), &[0x7F, 0x34, 0x12, 0xC0]);
 
+                let copy = transfer.then(|| (e.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap(),
+                    e.compute(sources::TRANSFER_SOURCE).unwrap()));
                 let draws = [
                     (quad_tri(-1.0, 0.5, -1.0, 1.0, 0.85, w_vals[0]), [0, 0, w as i32, h as i32]),
                     (quad_tri(-0.5, 1.0, -0.8, 0.8, 0.42, w_vals[1]), [4, 4, (w - 8) as i32, (h - 8) as i32]),
@@ -5631,6 +5751,22 @@ mod tests {
                         targets: [None, None], sources: [None; 3], tables: None, shadow: Some(sh),
                         overwrite_scissor: false, stand_in: 0, zprepass_safe: false, shadow_d32: use_d32,
                     }).unwrap();
+                }
+                if let Some((dst, prog)) = copy {
+                    e.release().unwrap();
+                    assert_eq!(e.shadow_d32_active.is_some(), use_d32);
+                    let values: [(&str, &[i32]); 12] = [
+                        ("target_column", &[0]), ("size", &[32, 32]), ("scale", &[1, 1]),
+                        ("input_height", &[32]), ("output_height", &[32]), ("source_height", &[32]),
+                        ("flip", &[0]), ("input_format", &[0]), ("output_format", &[0]),
+                        ("source_row", &[0]), ("source_column", &[0]), ("target_row", &[0]),
+                    ];
+                    e.dispatch(prog, [sh, dst], &values, (4, 4), [0, 0, 32, 32]).unwrap();
+                    assert!(e.shadow_d32_active.is_none());
+                    if use_d32 {
+                        assert_eq!(e.images.get(sh.0).unwrap().backing, e.images.get(dst.0).unwrap().backing);
+                    }
+                    return e.read(dst, 4).unwrap();
                 }
                 e.read(sh, 4).unwrap()
             };
