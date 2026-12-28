@@ -5483,6 +5483,8 @@ impl Gles {
             let target = self.surface_rows(memory, t.output, (t.output_width, height), output_kind, t.output_tiled, Some(rows))?;
             if let Some(gap) = tail {
                 self.surfaces[target].tail_gap = gap;
+            } else if gap == 0 && t.copy == (t.output_width, t.output_height) {
+                self.surfaces[target].tail_gap = 0;
             }
             if self.surfaces[source].checked && self.surfaces[target].checked {
                 break (source, target);
@@ -6675,7 +6677,9 @@ impl Gles {
         let settled = self.rows_needed(index, rows);
         let s = &mut self.surfaces[index];
         s.settled = settled;
-        let (addr, len) = (s.addr + settled.0 * s.row_bytes(), (settled.1 - settled.0) * s.row_bytes());
+        let addr = s.addr + settled.0 * s.row_bytes();
+        let end = (s.addr + settled.1 * s.row_bytes()).min(s.addr + s.size() - s.tail_gap);
+        let len = end.saturating_sub(addr);
         for (_, o) in self.surfaces.iter_mut().enumerate().filter(|(i, o)| *i == index || o.overlaps(addr, len)) {
             o.alone = false;
         }
@@ -6687,7 +6691,9 @@ impl Gles {
         let s = &mut self.surfaces[index];
         s.drew(rows);
         if !std::mem::replace(&mut s.alone, true) {
-            let (addr, len) = (s.addr + s.settled.0 * s.row_bytes(), (s.settled.1 - s.settled.0) * s.row_bytes());
+            let addr = s.addr + s.settled.0 * s.row_bytes();
+            let end = (s.addr + s.settled.1 * s.row_bytes()).min(s.addr + s.size() - s.tail_gap);
+            let len = end.saturating_sub(addr);
             for (_, o) in self.surfaces.iter_mut().enumerate().filter(|(i, o)| *i != index && Some(*i) != along && o.overlaps(addr, len)) {
                 o.checked = false;
             }
@@ -6699,7 +6705,9 @@ impl Gles {
     fn adopt_all<M: GpuMemory>(&mut self, memory: &mut M, index: usize, rows: Option<(u32, u32)>) -> Result<Vec<usize>, String> {
         let needed = self.rows_needed(index, rows);
         let s = &self.surfaces[index];
-        let range = (s.addr + needed.0 * s.row_bytes(), s.addr + needed.1 * s.row_bytes());
+        let start = s.addr + needed.0 * s.row_bytes();
+        let end = (s.addr + needed.1 * s.row_bytes()).min(s.addr + s.size() - s.tail_gap).max(start);
+        let range = (start, end);
         let mut others: Vec<usize> = (0..self.surfaces.len()).filter(|&i| i != index && self.surfaces[i].dirty_overlaps(range.0, range.1 - range.0) && !s.over(&self.surfaces[i], range)).collect();
         // one the CPU wrote over since has nothing to give, as when it is
         // written back
