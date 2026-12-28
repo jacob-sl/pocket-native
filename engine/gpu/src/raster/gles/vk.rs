@@ -461,14 +461,14 @@ impl Recorder {
         Ok(())
     }
 
-    fn end_3d_pass(&mut self, device: &Device) -> Option<(NonZeroU32, NonZeroU32)> {
+    fn end_3d_pass(&mut self, device: &Device, end_line: u32) -> Option<(NonZeroU32, NonZeroU32)> {
         if self.pass.take().is_some() {
             if crate::prof::active() && !self.prof_pass_desc.is_empty() {
                 let desc = std::mem::take(&mut self.prof_pass_desc);
                 let (d, v, sh) = (self.prof_draws, self.prof_verts, self.prof_shadow);
                 crate::prof::event(|s| {
                     use std::fmt::Write;
-                    let _ = write!(s, "pass {desc} draws={d} verts={v} shadow={sh}");
+                    let _ = write!(s, "pass {desc} draws={d} verts={v} shadow={sh} end=L{end_line}");
                 });
             }
             (self.prof_draws, self.prof_verts, self.prof_shadow) = (0, 0, 0);
@@ -489,9 +489,10 @@ impl Recorder {
         }
     }
 
+    #[track_caller]
     fn end_pass(&mut self, device: &Device) -> Option<(NonZeroU32, NonZeroU32)> {
         debug_assert!(self.pending_copies.is_empty(), "pending_copies must be flushed before Recorder::end_pass");
-        self.end_3d_pass(device)
+        self.end_3d_pass(device, std::panic::Location::caller().line())
     }
 
     fn submit(&mut self, device: &Device) -> Result<(), String> {
@@ -523,6 +524,7 @@ impl Recorder {
             let signals: Vec<_> = signal.into_iter().chain(clock_sem).collect();
             let (commands, waits, stages, now) = ([self.command], wait.as_slice(), [vk::PipelineStageFlags::TRANSFER], Clock::now());
             let submit = [vk::SubmitInfo::default().command_buffers(&commands).wait_semaphores(waits).wait_dst_stage_mask(&stages[..waits.len()]).signal_semaphores(&signals)];
+            let qsub_t0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
             if let Err(error) = device.device.queue_submit(device.queue, &submit, fence) {
                 device.device.destroy_fence(fence, None);
                 if let (Some(clock), Some(sem)) = (&mut self.clock, clock_sem) {
@@ -532,12 +534,13 @@ impl Recorder {
                 }
                 return Err(vk_error("submit commands")(error));
             }
+            let qsub_us = if qsub_t0 != 0 { crate::prof::now_us().saturating_sub(qsub_t0) } else { 0 };
             self.flying.push_back((self.serial, fence, self.command));
             if crate::prof::active() {
                 let (ser, rec, fly, w, sg) = (self.serial, self.recorded, self.flying.len(), wait.is_some() as u8, signal.is_some() as u8);
                 crate::prof::event(|s| {
                     use std::fmt::Write;
-                    let _ = write!(s, "submit serial={ser} rec={rec} flying={fly} wait={w} sig={sg}");
+                    let _ = write!(s, "submit serial={ser} rec={rec} flying={fly} wait={w} sig={sg} qsub_us={qsub_us}");
                 });
             }
             if let Some(sem) = clock_sem {
@@ -1254,13 +1257,27 @@ fn helper_spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, Stri
 }
 
 fn kept_spirv(key: u64, make: impl FnOnce() -> Result<Vec<u32>, String>) -> Result<Vec<u32>, String> {
+    let t0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
     let path = spirv_dir().map(|dir| dir.join(format!("{key:016x}.spv")));
     if let Some(words) = path.as_deref().and_then(saved_spirv) {
+        if t0 != 0 {
+            let us = crate::prof::now_us().saturating_sub(t0);
+            if us >= 500 {
+                crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "spirv key={key:016x} hit=1 us={us} write_us=0"); });
+            }
+        }
         return Ok(words);
     }
     let words = make()?;
+    let t1 = if t0 != 0 { crate::prof::now_us() } else { 0 };
     if let Some(path) = &path {
         packed::write(path, &words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>());
+    }
+    if t0 != 0 {
+        let t2 = crate::prof::now_us();
+        let make_us = t1.saturating_sub(t0);
+        let write_us = t2.saturating_sub(t1);
+        crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "spirv key={key:016x} hit=0 us={make_us} write_us={write_us}"); });
     }
     Ok(words)
 }
@@ -1368,6 +1385,7 @@ impl Maker {
     /// a program's SPIR-V saved and, where the game is about to draw with it,
     /// a pipeline of it made, which leaves its shaders compiled
     pub(super) fn make(&self, vertex: &str, fragment: &str, drawn: bool) -> Result<(), String> {
+        let t0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
         let device = &self.device.device;
         let mut modules = Vec::with_capacity(2);
         let mut made = Ok(());
@@ -1377,6 +1395,7 @@ impl Maker {
                 Err(error) => made = made.and(Err(error)),
             }
         }
+        let t1 = if t0 != 0 { crate::prof::now_us() } else { 0 };
         if let (&[vertex_module, fragment_module], true) = (modules.as_slice(), drawn) {
             let (bindings, attributes) = shaded_input(&ANY_INPUT[..inputs_of(vertex)]);
             let baked = Baked { blend: None, color_mask: 0xF, depth_only: false };
@@ -1388,7 +1407,14 @@ impl Maker {
                 }
             });
         }
+        let t2 = if t0 != 0 { crate::prof::now_us() } else { 0 };
         modules.into_iter().for_each(|module| unsafe { device.destroy_shader_module(module, None) });
+        if t0 != 0 {
+            let spirv_us = t1.saturating_sub(t0);
+            let pipe_us = t2.saturating_sub(t1);
+            let tot = t2.saturating_sub(t0);
+            crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "maker us={tot} spirv_us={spirv_us} pipe_us={pipe_us} drawn={}", drawn as u8); });
+        }
         made
     }
 }
@@ -1766,7 +1792,7 @@ void main() {
         if self.recorder.pending_copies.iter().any(|c| c.src == id || c.dst == id) {
             self.flush_copies();
         }
-        self.recorder.end_3d_pass(&self.device);
+        self.recorder.end_3d_pass(&self.device, line!());
         let Some(slot) = self.images.get(id) else { return Ok(()) };
         let (old_b, alpha_one) = (slot.backing, slot.alpha_one);
         let Some(bk) = self.backings.get(old_b) else { return Ok(()) };
@@ -1850,7 +1876,7 @@ void main() {
             return;
         }
         if self.recorder.pass.is_some() {
-            self.recorder.end_3d_pass(&self.device);
+            self.recorder.end_3d_pass(&self.device, line!());
         }
         if self.device.push.is_none() {
             self.recorder.pending_copies.clear();
@@ -2018,7 +2044,7 @@ void main() {
         let Some(active) = self.shadow_d32_active.take() else {
             return Ok(());
         };
-        self.recorder.end_3d_pass(&self.device);
+        self.recorder.end_3d_pass(&self.device, line!());
         let Some(tgt_b) = self.images.get(active.target).map(|s| s.backing) else {
             return Ok(());
         };
@@ -2144,11 +2170,13 @@ void main() {
         Ok(())
     }
 
+    #[track_caller]
     fn end_pass(&mut self) -> Option<(NonZeroU32, NonZeroU32)> {
+        let line = std::panic::Location::caller().line();
         if let Err(e) = self.flush_shadow_d32() {
             log::error!("flush_shadow_d32 failed in end_pass: {e}");
         }
-        let wasted = self.recorder.end_3d_pass(&self.device);
+        let wasted = self.recorder.end_3d_pass(&self.device, line);
         self.flush_copies();
         wasted
     }
@@ -2812,7 +2840,7 @@ void main() {
                     }
                     self.flush_clears(|pending| pending == images[0].0);
                     self.clears.retain(|(pending, ..)| *pending != images[1].0);
-                    self.recorder.end_3d_pass(&self.device);
+                    self.recorder.end_3d_pass(&self.device, line!());
                     if !self.recorder.pending_copies.is_empty() {
                         if self.recorder.pending_copies[0].dst == images[0].0
                             || self.recorder.pending_copies.iter().any(|c| c.src == images[1].0)
@@ -2847,7 +2875,7 @@ void main() {
         for texture in images {
             self.flush_clears(|pending| pending == texture.0);
         }
-        self.recorder.end_3d_pass(&self.device);
+        self.recorder.end_3d_pass(&self.device, line!());
         // If src has deferred alpha_one=true, either forward it into a direct transfer (input_format=1)
         // or materialize alpha before sampling.
         let src_a1 = self.slot_alpha_one(images[0].0);
@@ -3776,7 +3804,16 @@ void main() {{
             return Ok(pipeline);
         }
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs]) };
+        let pt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
         let pipeline = self.device.pipeline(self.device.cache, &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
+        if pt0 != 0 {
+            let us = crate::prof::now_us().saturating_sub(pt0);
+            let b = baked.blend.unwrap_or(0);
+            let cm = baked.color_mask;
+            let dep = baked.depth_only as u8;
+            let tri = (key == TRIANGLES) as u8;
+            crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "vk_pipe us={us} blend=0x{b:08x} mask=0x{cm:x} dep_only={dep} tri={tri}"); });
+        }
         program.pipelines.insert((baked, pass, key), pipeline);
         if let (Some(name), Some(&(color, depth))) = (&program.name, self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats)) {
             let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());

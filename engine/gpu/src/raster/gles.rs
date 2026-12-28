@@ -5864,8 +5864,14 @@ impl Gles {
                 if !wait {
                     return Ok(None);
                 }
+                let wt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
                 while self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&key)) {
                     self.take_compiled(true);
+                }
+                if wt0 != 0 {
+                    let us = crate::prof::now_us().saturating_sub(wt0);
+                    let lit = (key.0[26] != 0) as u8;
+                    crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "prog_wait us={us} lit={lit}"); });
                 }
                 if let Some(&program) = self.programs.get(&key) {
                     return Ok(Some(program));
@@ -5916,6 +5922,12 @@ impl Gles {
                 } else {
                     BUILDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                if crate::prof::active() {
+                    let lit = (key.0[26] != 0) as u8;
+                    let lwords = key.2.len();
+                    let pend = compiler.pending.len();
+                    crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "prog_miss lit={lit} lwords={lwords} pending={pend} load={}", load as u8); });
+                }
                 self.fingerprints.0.insert(key.clone(), fingerprint);
                 if compiler.jobs.send(Compile { key, vertex: compiled, fragment, cached, preload: self.preloading, saved: self.precaching, load }).is_err() {
                     BUILDING.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -5927,6 +5939,9 @@ impl Gles {
         }
         // built on the GL thread from the sources made here, where making
         // them again there doubled the string work of every program
+        let was_ready = self.spirv_ready.contains(&key) as u8;
+        let on_worker = self.worker.here() as u8;
+        let bt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
         let build = |this: &mut Self| {
             if let Some(&program) = this.programs.get(&key) {
                 return Ok(Some(program));
@@ -5942,6 +5957,11 @@ impl Gles {
                 Err(error) => return Err(error),
             };
             this.spirv_ready.remove(&key);
+            if bt0 != 0 {
+                let us = crate::prof::now_us().saturating_sub(bt0);
+                let lit = (key.0[26] != 0) as u8;
+                crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "prog_build us={us} on_worker={on_worker} spirv_ready={was_ready} wait={} lit={lit}", wait as u8); });
+            }
             this.programs.insert(key.clone(), program);
             this.fingerprints.1.insert(program, fingerprint);
             let _name = this.note_program(&key);
@@ -6067,6 +6087,11 @@ impl Gles {
         self.fragment = None;
         self.stamped = None;
         log::info!("let go of {} programs, keeping {} at most for this driver", programs.len(), self.program_cap);
+        if crate::prof::active() {
+            let n = programs.len();
+            let cap = self.program_cap;
+            crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "cap_progs dropped={n} cap={cap}"); });
+        }
         let gl = self.gl;
         self.worker.post_keeping(move || {
             programs.into_iter().for_each(|program| delete_program(&gl, program));
@@ -7539,8 +7564,13 @@ impl Gles {
         self.fragment = None;
         self.stamped = None;
         log::warn!("{why}: letting go of {} textures, {} programs and the vertex arrays kept on the GPU", textures.len(), programs.len());
+        if crate::prof::active() {
+            let (nt, np) = (textures.len(), programs.len());
+            crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "make_room texs={nt} progs={np} why={why}"); });
+        }
         let gl = self.gl;
         self.worker.post_keeping(move || {
+            let mr_t0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
             disturb();
             local(|local| {
                 local.resident.buffers.clear();
@@ -7568,6 +7598,10 @@ impl Gles {
                 });
             }
             programs::trim_heap();
+            if mr_t0 != 0 {
+                let us = crate::prof::now_us().saturating_sub(mr_t0);
+                crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "make_room_worker us={us}"); });
+            }
         });
     }
 
@@ -8418,6 +8452,24 @@ impl Gles {
 
     pub(super) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
         let _timed = timed(8);
+        struct SlowDrawGuard { t0: u64, target: u32, w: u32, h: u32 }
+        impl Drop for SlowDrawGuard {
+            fn drop(&mut self) {
+                if self.t0 != 0 {
+                    let us = crate::prof::now_us().saturating_sub(self.t0);
+                    if us >= 15_000 {
+                        let (t, w, h) = (self.target, self.w, self.h);
+                        crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "slow_draw us={us} target=0x{t:08x} ext={w}x{h}"); });
+                    }
+                }
+            }
+        }
+        let _slow_draw = SlowDrawGuard {
+            t0: if crate::prof::active() { crate::prof::now_us() } else { 0 },
+            target: draw.target,
+            w: draw.width,
+            h: draw.height,
+        };
         let empty = match draw.geometry {
             Geometry::Triangles(triangles) => triangles.is_empty(),
             Geometry::Shaded(shading) => shading.indices.is_empty(),
