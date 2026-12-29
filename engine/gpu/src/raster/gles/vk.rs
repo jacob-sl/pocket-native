@@ -775,6 +775,7 @@ pub(super) struct VkExec {
     inputs: VkRing,
     indices: VkRing,
     tables: VkRing,
+    rects: VkRing,
     tables_at: usize,
     tables_tex_default: Option<Image>,
     tables_tex: vk::ImageView,
@@ -798,6 +799,7 @@ pub(super) struct VkExec {
     /// what copies are drawn with: the vertex shader, and a pass that does
     /// not load what the target held where they go
     painter: Option<(vk::ShaderModule, vk::RenderPass, vk::RenderPass)>,
+    rects_copy: Option<(vk::ShaderModule, vk::ShaderModule, vk::Pipeline)>,
     /// Exp 14: hardware TBDR D32_SFLOAT shadow depth buffer and resolve pipelines
     shadow_d32_buf: Option<ShadowD32Buf>,
     shadow_d32_active: Option<ShadowD32Active>,
@@ -1056,6 +1058,52 @@ struct Paint {
     pipeline: vk::Pipeline,
     constants: Vec<(String, usize, usize)>,
 }
+
+const RECTS_COPY_VERTEX_SOURCE: &str = "
+#version 450
+layout(push_constant) uniform CopyParams {
+    ivec4 params; // dst_w, dst_h, flipped, unused
+};
+layout(set = 0, binding = 5, std430) readonly buffer RectBuf {
+    ivec4 rects[]; // 2 ivec4 per rect: [sx, sy, dx, dy], [w, h, 0, 0]
+};
+layout(location = 0) flat out ivec4 v_rect;
+layout(location = 1) flat out ivec2 v_size;
+void main() {
+    int vid = int(gl_VertexIndex);
+    int r = vid / 6;
+    int c = vid - r * 6;
+    ivec4 a = rects[r * 2];
+    ivec4 b = rects[r * 2 + 1];
+    ivec2 corner = (c == 0) ? ivec2(0, 0)
+                 : (c == 1) ? ivec2(1, 0)
+                 : (c == 2 || c == 3) ? ivec2(1, 1)
+                 : (c == 4) ? ivec2(0, 1)
+                 : ivec2(0, 0);
+    vec2 px = vec2(a.zw + corner * b.xy);
+    vec2 ndc = (px / vec2(params.xy)) * 2.0 - 1.0;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_rect = a;
+    v_size = b.xy;
+}
+";
+
+const RECTS_COPY_FRAGMENT_SOURCE: &str = "
+#version 450
+layout(push_constant) uniform CopyParams {
+    ivec4 params; // dst_w, dst_h, flipped, unused
+};
+layout(set = 0, binding = 2) uniform texture2D src_tex;
+layout(location = 0) flat in ivec4 v_rect;
+layout(location = 1) flat in ivec2 v_size;
+layout(location = 0) out vec4 frag_color;
+void main() {
+    ivec2 dst_px = ivec2(gl_FragCoord.xy);
+    ivec2 local = dst_px - v_rect.zw;
+    int sy = (params.z != 0) ? (v_rect.y + v_size.y - 1 - local.y) : (v_rect.y + local.y);
+    frag_color = texelFetch(src_tex, ivec2(v_rect.x + local.x, sy), 0);
+}
+";
 
 const PAINT_VERTEX_SOURCE: &str = "#version 450
 void main() {
@@ -1807,6 +1855,7 @@ impl VkExec {
         let inputs = VkRing::new(&device, 8 << 20, vertex_usage, 16)?;
         let indices = VkRing::new(&device, 2 << 20, vk::BufferUsageFlags::INDEX_BUFFER, 4)?;
         let mut tables = VkRing::new(&device, 8 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, storage_align)?;
+        let rects = VkRing::new(&device, 256 << 10, vk::BufferUsageFlags::STORAGE_BUFFER, storage_align)?;
         let staging = VkRing::new(&device, 8 << 20, vk::BufferUsageFlags::TRANSFER_SRC, 4)?;
         let tables_at = tables.push(&device, &mut recorder, &vec![0; TABLES_SIZE], storage_align)?;
         let mut tables_tex_default = device.image_with(vk::Format::R16_SFLOAT, (257, 30), vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, 1, false, vk::ComponentMapping::default(), false)?;
@@ -1866,6 +1915,7 @@ impl VkExec {
             inputs,
             indices,
             tables,
+            rects,
             tables_at,
             tables_tex_default: Some(tables_tex_default),
             tables_tex,
@@ -1886,6 +1936,7 @@ impl VkExec {
             computes: Slab::default(),
             compute_layout: None,
             painter: None,
+            rects_copy: None,
             shadow_d32_buf: None,
             shadow_d32_active: None,
             shadow_d32_paint_clear: None,
@@ -3466,12 +3517,216 @@ void main() {
         Ok(())
     }
 
+    /// Batch N non-overlapping colour rect copies (optionally Y-flipped) into a
+    /// single graphics render pass + single draw call using a dedicated SSBO
+    /// ring (`self.rects`, completely isolated from `self.tables`). On TBDR
+    /// Vulkan drivers (PanVK/Mali-G52), multi-region `vkCmdBlitImage` opens a
+    /// separate fragment batch per region, whereas one quad draw stays in 1
+    /// batch with bit-exact integer `texelFetch`.
+    fn draw_rects_batched(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]], flipped: bool) -> Result<bool, String> {
+        if !self.device.paints || self.device.push.is_none() || rects.len() <= 1 {
+            return Ok(false);
+        }
+        let (Some(src_b), Some(dst_b)) = (self.images.get(source.0).map(|s| s.backing), self.images.get(target.0).map(|s| s.backing)) else {
+            return Err("no such texture".to_owned());
+        };
+        if src_b == dst_b {
+            return Ok(false);
+        }
+        let (src_ext, src_sampled, dst_ext) = {
+            let (Some(from), Some(to)) = (self.backings.get(src_b).map(|bk| &bk.image), self.backings.get(dst_b).map(|bk| &bk.image)) else {
+                return Err("no such texture".to_owned());
+            };
+            if from.format != vk::Format::R8G8B8A8_UNORM
+                || to.format != vk::Format::R8G8B8A8_UNORM
+                || from.levels != 1
+                || from.layers != 1
+                || !from.identity
+                || !from.usage.contains(vk::ImageUsageFlags::SAMPLED)
+                || to.levels != 1
+                || to.layers != 1
+                || !to.identity
+                || !to.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                || to.extent.0 == 0
+                || to.extent.1 == 0
+                || to.extent.0 > self.device.largest
+                || to.extent.1 > self.device.largest
+            {
+                return Ok(false);
+            }
+            (from.extent, from.sampled, to.extent)
+        };
+        let (src_w, src_h) = (src_ext.0 as i64, src_ext.1 as i64);
+        let (dst_w, dst_h) = (dst_ext.0 as i64, dst_ext.1 as i64);
+        let mut valid_count = 0usize;
+        let (mut ux0, mut uy0, mut ux1, mut uy1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut full_rect = false;
+        let mut packed = Vec::with_capacity(rects.len() * 32);
+        let mut dst_boxes: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(rects.len());
+        for &[x, y, to_x, to_y, width, height] in rects {
+            if width == 0 || height == 0 {
+                continue;
+            }
+            if width < 0 || height < 0 || x < 0 || y < 0 || to_x < 0 || to_y < 0 {
+                return Ok(false);
+            }
+            let (sx1, sy1) = (x as i64 + width as i64, y as i64 + height as i64);
+            let (dx1, dy1) = (to_x as i64 + width as i64, to_y as i64 + height as i64);
+            if sx1 > src_w || sy1 > src_h || dx1 > dst_w || dy1 > dst_h {
+                return Ok(false);
+            }
+            let (dx1, dy1) = (dx1 as i32, dy1 as i32);
+            ux0 = ux0.min(to_x);
+            uy0 = uy0.min(to_y);
+            ux1 = ux1.max(dx1);
+            uy1 = uy1.max(dy1);
+            if to_x == 0 && to_y == 0 && dx1 == dst_ext.0 as i32 && dy1 == dst_ext.1 as i32 {
+                full_rect = true;
+            }
+            dst_boxes.push((to_y, dy1, to_x, dx1));
+            for w in [x, y, to_x, to_y, width, height, 0, 0] {
+                packed.extend_from_slice(&w.to_ne_bytes());
+            }
+            valid_count += 1;
+        }
+        if valid_count == 0 {
+            return Ok(true);
+        }
+        if valid_count == 1
+            || valid_count.checked_mul(6).map_or(true, |v| v > u32::MAX as usize)
+            || packed.len() > self.device.max_storage_range as usize
+        {
+            return Ok(false);
+        }
+        // Reject overlapping destination rects so fragment write order never diverges from sequential blits.
+        dst_boxes.sort_unstable();
+        for i in 0..dst_boxes.len() {
+            let (_, ay1, ax0, ax1) = dst_boxes[i];
+            for &(by0, _, bx0, bx1) in &dst_boxes[i + 1..] {
+                if by0 >= ay1 {
+                    break;
+                }
+                if ax0 < bx1 && bx0 < ax1 {
+                    return Ok(false);
+                }
+            }
+        }
+        if self.compute_layout.is_none() {
+            self.compute_layout = Some(self.device.compute_layout()?);
+        }
+        let (_, pass_dc, pass_ld) = match self.painter {
+            Some(painter) => painter,
+            None => {
+                let vertex = self.device.module(&helper_spirv(naga::ShaderStage::Vertex, PAINT_VERTEX_SOURCE)?)?;
+                let pass_dc = match self.device.pass_loading(Some(vk::Format::R8G8B8A8_UNORM), None, [vk::AttachmentLoadOp::DONT_CARE; 2]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        unsafe { self.device.device.destroy_shader_module(vertex, None) };
+                        return Err(e);
+                    }
+                };
+                let pass_ld = match self.device.pass_loading(Some(vk::Format::R8G8B8A8_UNORM), None, [vk::AttachmentLoadOp::LOAD; 2]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        unsafe {
+                            self.device.device.destroy_render_pass(pass_dc, None);
+                            self.device.device.destroy_shader_module(vertex, None);
+                        }
+                        return Err(e);
+                    }
+                };
+                let painter = (vertex, pass_dc, pass_ld);
+                self.painter = Some(painter);
+                painter
+            }
+        };
+        let pipeline = match self.rects_copy {
+            Some((_, _, pipe)) => pipe,
+            None => {
+                let vs = self.device.module(&helper_spirv(naga::ShaderStage::Vertex, RECTS_COPY_VERTEX_SOURCE)?)?;
+                let fs = match helper_spirv(naga::ShaderStage::Fragment, RECTS_COPY_FRAGMENT_SOURCE).and_then(|spv| self.device.module(&spv)) {
+                    Ok(fs) => fs,
+                    Err(e) => {
+                        unsafe { self.device.device.destroy_shader_module(vs, None) };
+                        return Err(e);
+                    }
+                };
+                let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
+                let pipe = match self.device.paint_pipeline(layout, pass_dc, vs, fs) {
+                    Ok(pipe) => pipe,
+                    Err(e) => {
+                        unsafe {
+                            self.device.device.destroy_shader_module(vs, None);
+                            self.device.device.destroy_shader_module(fs, None);
+                        }
+                        return Err(e);
+                    }
+                };
+                self.rects_copy = Some((vs, fs, pipe));
+                pipe
+            }
+        };
+        let buf_at = self.rects.push(&self.device, &mut self.recorder, &packed, 16)?;
+        if full_rect {
+            self.cow_detach_overwrite(target.0)?;
+        } else {
+            self.cow_detach_partial(target.0)?;
+        }
+        let dst_b = self.images.get(target.0).ok_or("no such texture")?.backing;
+        let dst_bk = self.backings.get_mut(dst_b).ok_or("no such texture")?;
+        if dst_bk.image.framebuffer == vk::Framebuffer::null() {
+            dst_bk.image.framebuffer = self.device.framebuffer(pass_dc, &[dst_bk.image.view], dst_bk.image.extent)?;
+        }
+        let framebuffer = dst_bk.image.framebuffer;
+        let layout = self.compute_layout.as_ref().ok_or("no compute layout")?.pipeline;
+        let push = self.device.push.as_ref().ok_or("no push descriptors")?;
+        let pass = if full_rect { pass_dc } else { pass_ld };
+        let render_area = vk::Rect2D {
+            offset: vk::Offset2D { x: ux0, y: uy0 },
+            extent: vk::Extent2D { width: (ux1 - ux0) as u32, height: (uy1 - uy0) as u32 },
+        };
+        let src_info = [vk::DescriptorImageInfo::default().image_view(src_sampled).image_layout(vk::ImageLayout::GENERAL)];
+        let smp_info = [vk::DescriptorImageInfo::default().sampler(self.nearest)];
+        let buf_info = [vk::DescriptorBufferInfo::default().buffer(self.rects.buffer.buffer).offset(buf_at as u64).range(packed.len() as u64)];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&src_info),
+            vk::WriteDescriptorSet::default().dst_binding(4).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&smp_info),
+            vk::WriteDescriptorSet::default().dst_binding(5).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buf_info),
+        ];
+        let pc_words = [dst_ext.0 as i32, dst_ext.1 as i32, flipped as i32, 0i32];
+        let mut pc_bytes = [0u8; 16];
+        for (i, w) in pc_words.iter().enumerate() {
+            pc_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        let begin = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(render_area);
+        let command = self.recorder.command;
+        unsafe {
+            let d = &self.device.device;
+            self.device.barrier(command);
+            d.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
+            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            d.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: dst_ext.0 as f32, height: dst_ext.1 as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            d.cmd_set_scissor(command, 0, &[render_area]);
+            push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, layout, 0, &writes);
+            d.cmd_push_constants(command, layout, vulkan::COPIES, 0, &pc_bytes);
+            d.cmd_draw(command, (valid_count * 6) as u32, 1, 0, 0);
+            d.cmd_end_render_pass(command);
+            self.device.barrier(command);
+        }
+        self.recorder.recorded += 1;
+        (self.recorder.pipeline, self.recorder.cache) = (vk::Pipeline::null(), Cache::default());
+        Ok(true)
+    }
+
     /// rectangles of a colour image copied upside down into another, each
     /// from x, y, to x, y, width, height.
     pub(super) fn flip_rects(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]]) -> Result<(), String> {
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
         self.end_pass();
         self.cow_materialize_alpha(source.0)?;
+        if rects.len() > 1 && self.draw_rects_batched(source, target, rects, true)? {
+            return Ok(());
+        }
         self.cow_detach_partial(target.0)?;
         let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0).and_then(|s| self.backings.get(s.backing)).map(|bk| &bk.image)) else { return Err("no such texture".to_owned()) };
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
@@ -5491,6 +5746,11 @@ impl Drop for VkExec {
                 device.device.destroy_pipeline(paint.pipeline, None);
                 device.device.destroy_shader_module(paint.fragment, None);
             }
+            if let Some((vs, fs, pipe)) = self.rects_copy.take() {
+                device.device.destroy_pipeline(pipe, None);
+                device.device.destroy_shader_module(vs, None);
+                device.device.destroy_shader_module(fs, None);
+            }
             if let Some((vertex, pass_dc, pass_ld)) = self.painter.take() {
                 device.device.destroy_shader_module(vertex, None);
                 device.device.destroy_render_pass(pass_dc, None);
@@ -5530,7 +5790,7 @@ impl Drop for VkExec {
         for bk in self.backings.drain() {
             self.device.destroy_image(bk.image);
         }
-        for buffer in [&self.vertices, &self.uniforms, &self.shading, &self.inputs, &self.indices, &self.tables, &self.staging].map(|ring| &ring.buffer).into_iter().chain(&self.readback).chain(&self.spare).chain(&self.scratch) {
+        for buffer in [&self.vertices, &self.uniforms, &self.shading, &self.inputs, &self.indices, &self.tables, &self.rects, &self.staging].map(|ring| &ring.buffer).into_iter().chain(&self.readback).chain(&self.spare).chain(&self.scratch) {
             self.device.destroy_buffer(buffer);
         }
     }
@@ -5570,6 +5830,105 @@ fn pipeline_blend(blend: Option<u32>) -> Option<u32> {
 mod tests {
     use super::tests_support::{fragments, small_draw};
     use super::*;
+
+    #[test]
+    fn batched_flip_rects_matches_exact_and_preserves_tables_across_ring_wrap() {
+        let Ok(mut vk) = VkExec::new() else { return };
+        if !vk.device.paints || vk.device.push.is_none() {
+            return;
+        }
+        let (w, h) = (512u32, 800u32);
+        let (dst_w, dst_h) = (512u32, 1024u32);
+        let src = vk.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+        let dst = vk.texture(vk::Format::R8G8B8A8_UNORM, (dst_w, dst_h)).unwrap();
+
+        let mut src_bytes = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let p = ((y * w + x) * 4) as usize;
+                src_bytes[p] = (x.wrapping_mul(7) ^ y.wrapping_mul(3)) as u8;
+                src_bytes[p + 1] = (y.wrapping_mul(11) ^ (x >> 2)) as u8;
+                src_bytes[p + 2] = ((x + y) & 0xff) as u8;
+                src_bytes[p + 3] = 255;
+            }
+        }
+        let mut dst_init = vec![0x33u8; (dst_w * dst_h * 4) as usize];
+        for i in (3..dst_init.len()).step_by(4) {
+            dst_init[i] = 0xAA;
+        }
+        vk.upload(src, &src_bytes).unwrap();
+        vk.upload(dst, &dst_init).unwrap();
+
+        // Reproduce YW2's 99-rect shifted retile pattern (16px tall rows, 30+2 tile splits).
+        let mut rects: Vec<[i32; 6]> = Vec::new();
+        for row in 0..49i32 {
+            let sy = row * 16;
+            let dy = 224 + row * 16;
+            rects.push([0, sy, 32, dy, 480, 16]);
+            rects.push([480, sy, 0, dy + 16, 32, 16]);
+        }
+        rects.push([0, 49 * 16, 32, 224 + 49 * 16, 480, 16]);
+        assert_eq!(rects.len(), 99);
+
+        // Snapshot `self.tables` state and sentinel bytes before hammering `self.rects`.
+        let sentinel: Vec<u8> = (0..TABLES_SIZE).map(|i| ((i.wrapping_mul(131) ^ 0x5A) & 0xFF) as u8).collect();
+        let tables_at_before = vk.tables.push(&vk.device, &mut vk.recorder, &sentinel, 0).unwrap();
+        let tables_buf_before = vk.tables.buffer.buffer;
+        let tables_laps_before = vk.tables.laps;
+        let tables_off_before = vk.tables.offset;
+
+        // First call: check exact CPU parity on Y-flipped 99-rect transfer.
+        vk.flip_rects(src, dst, &rects).unwrap();
+        vk.send().unwrap();
+        let got = vk.read(dst, 4).unwrap();
+
+        let mut expected = dst_init.clone();
+        for &[sx, sy, dx, dy, rw, rh] in &rects {
+            for ly in 0..rh {
+                let src_y = (sy + rh - 1 - ly) as usize;
+                let dst_y = (dy + ly) as usize;
+                let s0 = (src_y * w as usize + sx as usize) * 4;
+                let d0 = (dst_y * dst_w as usize + dx as usize) * 4;
+                let len = rw as usize * 4;
+                expected[d0..d0 + len].copy_from_slice(&src_bytes[s0..s0 + len]);
+            }
+        }
+        let mut diffs = 0usize;
+        for (a, b) in got.chunks_exact(4).zip(expected.chunks_exact(4)) {
+            if a != b {
+                diffs += 1;
+            }
+        }
+        assert_eq!(diffs, 0, "batched flip_rects differed in {diffs} pixels");
+
+        // Force `self.rects` (256 KiB initial) to wrap multiple laps (and grow on in-flight pressure).
+        // 99 rects * 32 B = 3168 B per call; 120 calls = ~380 KiB (> 1.5x ring size).
+        for i in 0..120 {
+            vk.flip_rects(src, dst, &rects).unwrap();
+            if i % 15 == 14 {
+                vk.send().unwrap();
+            }
+        }
+        vk.send().unwrap();
+
+        // Verify `self.tables` was 100% untouched (buffer, laps, offset, and mapped bytes).
+        assert_eq!(vk.tables.buffer.buffer, tables_buf_before);
+        assert_eq!(vk.tables.laps, tables_laps_before);
+        assert_eq!(vk.tables.offset, tables_off_before);
+        let mapped_tables = unsafe { std::slice::from_raw_parts(vk.tables.buffer.mapped.add(tables_at_before), TABLES_SIZE) };
+        assert_eq!(mapped_tables, sentinel.as_slice(), "self.tables was mutated by draw_rects_batched");
+        assert!(vk.rects.laps >= 1 || vk.rects.buffer.size > (256 << 10), "expected self.rects to wrap or grow");
+
+        // Guard checks: overlapping dst rects and out-of-bounds src/dst rects must cleanly return Ok(false).
+        let overlapping = [[0, 0, 10, 10, 32, 32], [32, 0, 20, 20, 32, 32]];
+        assert_eq!(vk.draw_rects_batched(src, dst, &overlapping, true).unwrap(), false);
+        let oob_src = [[0, 0, 0, 0, 16, 16], [500, 0, 16, 0, 32, 16]];
+        assert_eq!(vk.draw_rects_batched(src, dst, &oob_src, true).unwrap(), false);
+        let oob_dst = [[0, 0, 0, 0, 16, 16], [0, 16, 500, 0, 32, 16]];
+        assert_eq!(vk.draw_rects_batched(src, dst, &oob_dst, true).unwrap(), false);
+        let single = [[0, 0, 0, 0, 16, 16]];
+        assert_eq!(vk.draw_rects_batched(src, dst, &single, true).unwrap(), false);
+    }
 
     #[test]
     fn depth_strip_matches_full_scale_including_stencil() {

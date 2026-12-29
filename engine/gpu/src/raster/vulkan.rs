@@ -66,6 +66,7 @@ pub(crate) struct Device {
     /// the longest side the driver takes for an image, a framebuffer and
     /// the viewport
     pub(crate) largest: u32,
+    pub(crate) max_storage_range: u32,
     pub(crate) pool: vk::CommandPool,
     pub(crate) push: Option<ash::khr::push_descriptor::Device>,
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
@@ -111,6 +112,8 @@ pub(crate) struct Image {
     pub(crate) layout: vk::ImageLayout,
     pub(crate) levels: u32,
     pub(crate) layers: u32,
+    pub(crate) usage: vk::ImageUsageFlags,
+    pub(crate) identity: bool,
     pub(crate) has_storage: bool,
 }
 
@@ -219,6 +222,7 @@ impl Device {
         let pushes = limits.max_push_constants_size >= PUSHED;
         PUSHES.store(pushes, std::sync::atomic::Ordering::Relaxed);
         let largest = [limits.max_image_dimension2_d, limits.max_framebuffer_width, limits.max_framebuffer_height, limits.max_viewport_dimensions[0], limits.max_viewport_dimensions[1]].into_iter().min().unwrap_or(0);
+        let max_storage_range = limits.max_storage_buffer_range;
         let (uuids, driver) = {
             let named = properties.api_version >= vk::API_VERSION_1_2 || has(ash::khr::driver_properties::NAME);
             let mut ids = vk::PhysicalDeviceIDProperties::default();
@@ -334,6 +338,7 @@ impl Device {
             paints: driver.contains("(driver id 20)") || driver.contains("(driver id 9)") || std::env::var_os("ZAKURO_VK_PAINT").is_some(),
             driver,
             largest,
+            max_storage_range,
             pool,
             push,
             dynamic,
@@ -485,7 +490,12 @@ impl Device {
                     return Err(vk_error("create an image view")(error));
                 }
             };
-            Ok(Image { image, memory, view, sampled, stencil, atomic, framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers, has_storage: usage.contains(vk::ImageUsageFlags::STORAGE) })
+            let identity = !cube
+                && matches!(components.r, vk::ComponentSwizzle::IDENTITY | vk::ComponentSwizzle::R)
+                && matches!(components.g, vk::ComponentSwizzle::IDENTITY | vk::ComponentSwizzle::G)
+                && matches!(components.b, vk::ComponentSwizzle::IDENTITY | vk::ComponentSwizzle::B)
+                && matches!(components.a, vk::ComponentSwizzle::IDENTITY | vk::ComponentSwizzle::A);
+            Ok(Image { image, memory, view, sampled, stencil, atomic, framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers, usage, identity, has_storage: usage.contains(vk::ImageUsageFlags::STORAGE) })
         }
     }
 
@@ -577,7 +587,7 @@ impl Device {
                 self.device.create_image_view(&info, None).map_err(vk_error("create a shared image's view"))
             });
             match view {
-                Ok(view) => Ok(Image { image, memory, view, sampled: view, stencil: view, atomic: vk::ImageView::null(), framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1, has_storage: false }),
+                Ok(view) => Ok(Image { image, memory, view, sampled: view, stencil: view, atomic: vk::ImageView::null(), framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1, usage: info.usage, identity: true, has_storage: false }),
                 Err(error) => {
                     self.device.destroy_image(image, None);
                     self.device.free_memory(memory, None);
@@ -908,7 +918,7 @@ pub(crate) const DRAW_AT: u32 = 1664;
 const PUSHED: u32 = 4096;
 
 /// the stages copies run in: compute, or drawn where the GPU draws in tiles.
-pub(crate) const COPIES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw());
+pub(crate) const COPIES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw());
 
 /// the stages that read and write pictures in a pass, vertices made from
 /// nothing the GPU wrote.
