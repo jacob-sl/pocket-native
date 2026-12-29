@@ -778,8 +778,9 @@ pub(super) struct VkExec {
     tables_at: usize,
     tables_tex_default: Option<Image>,
     tables_tex: vk::ImageView,
-    table_images: rustc_hash::FxHashMap<u64, Image>,
-    last_tables: Option<(u64, std::sync::Arc<[u8]>)>,
+    table_images: rustc_hash::FxHashMap<u64, (Image, u64)>,
+    table_image_tick: u64,
+    last_tables: Option<(u64, u64, std::sync::Arc<[u8]>)>,
     last_uniforms: Option<(u64, u64, usize)>,
     last_shading: Option<(u64, u64, usize)>,
     table_sets: rustc_hash::FxHashMap<u64, (u64, usize)>,
@@ -1869,6 +1870,7 @@ impl VkExec {
             tables_tex_default: Some(tables_tex_default),
             tables_tex,
             table_images: Default::default(),
+            table_image_tick: 0,
             last_tables: None,
             last_uniforms: None,
             last_shading: None,
@@ -4301,12 +4303,12 @@ void main() {{
         if color.is_none() || depth.is_none() {
             return false;
         }
-        if let Some((id, _)) = &job.tables {
-            if !self.table_images.contains_key(id) {
+        if let Some((_, light_id, _)) = &job.tables {
+            if !self.table_images.contains_key(light_id) {
                 return false;
             }
-        } else if let Some((id, _)) = &self.last_tables {
-            if !self.table_images.contains_key(id) {
+        } else if let Some((_, light_id, _)) = &self.last_tables {
+            if !self.table_images.contains_key(light_id) {
                 return false;
             }
         }
@@ -4559,8 +4561,8 @@ void main() {{
         // before the draw begins. Resolve all deferred copies first.
         self.flush_copies();
         let device = &self.device;
-        if let Some((id, bytes)) = &job.tables {
-            self.last_tables = Some((*id, bytes.clone()));
+        if let Some((id, light_id, bytes)) = &job.tables {
+            self.last_tables = Some((*id, *light_id, bytes.clone()));
             match self.table_sets.get(id).filter(|&&(laps, at)| self.tables.holds(laps, at)) {
                 Some(&(_, at)) => self.tables_at = at,
                 None => {
@@ -4573,14 +4575,12 @@ void main() {{
                 }
             }
         }
-        if let Some((id, bytes)) = self.last_tables.as_ref() {
-            if let Some(img) = self.table_images.get(id) {
+        if let Some((_, light_id, bytes)) = self.last_tables.as_ref() {
+            if let Some((img, last_use)) = self.table_images.get_mut(light_id) {
+                self.table_image_tick = self.table_image_tick.wrapping_add(1);
+                *last_use = self.table_image_tick;
                 self.tables_tex = img.sampled;
             } else {
-                self.recorder.end_pass(device);
-                let mut img = device.image_with(vk::Format::R16_SFLOAT, (257, 30), vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, 1, false, vk::ComponentMapping::default(), false)?;
-                let command = self.recorder.command;
-                device.transition(command, &mut img, vk::ImageLayout::GENERAL);
                 let read_pair = |row: usize, col: usize| -> (f32, f32) {
                     let off = (row * 256 + col) * 8;
                     if off + 8 <= bytes.len() {
@@ -4621,6 +4621,13 @@ void main() {{
                     }
                 }
                 let offset = self.staging.push(device, &mut self.recorder, &packed, 4)?;
+                let mut img = device.image_with(vk::Format::R16_SFLOAT, (257, 30), vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, 1, false, vk::ComponentMapping::default(), false)?;
+                let command = if self.recorder.pass.is_some() {
+                    self.recorder.upload_cmd(device)?
+                } else {
+                    self.recorder.command
+                };
+                device.transition(command, &mut img, vk::ImageLayout::GENERAL);
                 let subresource = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(offset as u64)
@@ -4631,14 +4638,17 @@ void main() {{
                     device.device.cmd_copy_buffer_to_image(command, self.staging.buffer.buffer, img.image, vk::ImageLayout::GENERAL, &[region]);
                     device.copied(command);
                 }
-                if self.table_images.len() >= 128 {
-                    let serial = self.recorder.serial;
-                    for (_, old) in self.table_images.drain() {
-                        self.recorder.doomed.push_back((serial, Doomed::Image(old)));
+                if self.table_images.len() >= 512 {
+                    if let Some((&evict_key, _)) = self.table_images.iter().min_by_key(|(_, (_, last))| *last) {
+                        if let Some((old, _)) = self.table_images.remove(&evict_key) {
+                            let serial = self.recorder.serial;
+                            self.recorder.doomed.push_back((serial, Doomed::Image(old)));
+                        }
                     }
                 }
+                self.table_image_tick = self.table_image_tick.wrapping_add(1);
                 let view = img.sampled;
-                self.table_images.insert(*id, img);
+                self.table_images.insert(*light_id, (img, self.table_image_tick));
                 self.tables_tex = view;
             }
         }
@@ -5489,7 +5499,7 @@ impl Drop for VkExec {
             if let Some(img) = self.tables_tex_default.take() {
                 device.destroy_image(img);
             }
-            for (_, img) in self.table_images.drain() {
+            for (_, (img, _)) in self.table_images.drain() {
                 device.destroy_image(img);
             }
             device.device.destroy_sampler(self.linear_clamp, None);

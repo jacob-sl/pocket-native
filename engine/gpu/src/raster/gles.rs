@@ -1274,7 +1274,7 @@ struct DrawJob {
     geometry: Submit,
     targets: [Option<glow::Texture>; 2],
     sources: [Option<glow::Texture>; 3],
-    tables: Option<(u64, Arc<[u8]>)>,
+    tables: Option<(u64, u64, Arc<[u8]>)>,
     /// the color surface a shadow map is drawn into, as an image.
     shadow: Option<glow::Texture>,
     /// true when this draw provably overwrites every pixel inside its scissor.
@@ -1314,7 +1314,7 @@ impl DrawJob {
         local(|local| {
             // the GL thread puts them past what the draws before still read,
             // this draw and those after bind them there
-            if let Some((id, bytes)) = &self.tables {
+            if let Some((id, _, bytes)) = &self.tables {
                 match local.table_sets.get(id).filter(|&&(laps, at)| local.tables.holds(laps, at)) {
                     Some(&(_, at)) => local.tables_at = Some(at),
                     None => match local.tables.push(&gl, glow::SHADER_STORAGE_BUFFER, bytes) {
@@ -3486,8 +3486,10 @@ pub struct Gles {
     vertex_array: glow::VertexArray,
     tables: Option<(u64, u64, u64)>,
     /// tables changed since the last draw went, they go with the next.
-    tables_due: Option<(u64, Arc<[u8]>)>,
+    tables_due: Option<(u64, u64, Arc<[u8]>)>,
     table_hashes: [(u64, u64); 24],
+    proc_hash: (u64, u64),
+    fog_hash: (u64, u64),
     table_sets: rustc_hash::FxHashMap<[u64; 26], (u64, Arc<[u8]>)>,
     table_set_ids: u64,
     texture_names: Vec<glow::Texture>,
@@ -3740,6 +3742,8 @@ impl Gles {
                 tables: None,
                 tables_due: None,
                 table_hashes: [(u64::MAX, 0); 24],
+                proc_hash: (u64::MAX, 0),
+                fog_hash: (u64::MAX, 0),
                 table_sets: Default::default(),
                 table_set_ids: 0,
                 texture_names: Vec::new(),
@@ -8493,9 +8497,34 @@ impl Gles {
             }
             key[table] = *hash;
         }
-        key[24] = procedural.generation();
-        key[25] = fog.generation();
-        if self.table_sets.len() > 256 {
+        let mut light_hasher = rustc_hash::FxHasher::default();
+        for &h in &key[..24] {
+            light_hasher.write_u64(h);
+        }
+        let light_id = light_hasher.finish();
+        if self.proc_hash.0 != generation.1 {
+            let mut hasher = rustc_hash::FxHasher::default();
+            for &[value, step] in procedural.maps().as_flattened() {
+                hasher.write_u64((value.to_bits() as u64) << 32 | step.to_bits() as u64);
+            }
+            let (colors, steps) = procedural.colors();
+            for rgba in colors.iter().chain(steps.iter()) {
+                for v in rgba {
+                    hasher.write_u32(v.to_bits());
+                }
+            }
+            self.proc_hash = (generation.1, hasher.finish());
+        }
+        if self.fog_hash.0 != generation.2 {
+            let mut hasher = rustc_hash::FxHasher::default();
+            for &[factor, step] in fog.entries() {
+                hasher.write_u64((factor.to_bits() as u64) << 32 | step.to_bits() as u64);
+            }
+            self.fog_hash = (generation.2, hasher.finish());
+        }
+        key[24] = self.proc_hash.1;
+        key[25] = self.fog_hash.1;
+        if self.table_sets.len() > 1024 {
             self.table_sets.clear();
         }
         let (id, bytes) = match self.table_sets.get(&key) {
@@ -8524,7 +8553,7 @@ impl Gles {
         };
         // they go with the next draw rather than on their own, which would
         // send the draws held so far off early
-        self.tables_due = Some((id, bytes));
+        self.tables_due = Some((id, light_id, bytes));
     }
 
     fn triangles(triangles: &[[Screen; 3]], (width, height): (f32, f32), depth_map: DepthMap) -> Vec<u8> {
@@ -12223,5 +12252,39 @@ mod tests {
             assert!(gles.surfaces[inner].dirty.is_none());
             assert!(gles.surfaces[inner].shadow.is_empty());
         }
+    }
+
+    #[test]
+    fn upload_tables_content_hashes_fog_and_keeps_light_id_stable() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(_) => return,
+        };
+        let lights = Tables::default();
+        let proc_tables = proctex::Tables::default();
+        let mut fog = crate::fog::Table::default();
+        let mut regs = vec![0u32; 0x300];
+
+        // Fog A
+        regs[crate::fog::REG_TABLE_INDEX] = 0;
+        fog.write(&mut regs, 1024 << 13);
+        gles.upload_tables(&lights, &proc_tables, &fog);
+        let (id_a1, light_a1, _) = gles.tables_due.take().unwrap();
+
+        // Fog B (generation bumps, content differs)
+        regs[crate::fog::REG_TABLE_INDEX] = 0;
+        fog.write(&mut regs, 512 << 13);
+        gles.upload_tables(&lights, &proc_tables, &fog);
+        let (id_b, light_b, _) = gles.tables_due.take().unwrap();
+        assert_ne!(id_a1, id_b, "distinct fog contents must get distinct SSBO table IDs");
+        assert_eq!(light_a1, light_b, "light_id must stay identical when only fog changes");
+
+        // Back to Fog A (monotonic generation bumped again, content matches A)
+        regs[crate::fog::REG_TABLE_INDEX] = 0;
+        fog.write(&mut regs, 1024 << 13);
+        gles.upload_tables(&lights, &proc_tables, &fog);
+        let (id_a2, light_a2, _) = gles.tables_due.take().unwrap();
+        assert_eq!(id_a1, id_a2, "returning to Fog A must hit table_sets by content hash");
+        assert_eq!(light_a1, light_a2, "light_id must remain identical");
     }
 }

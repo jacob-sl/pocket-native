@@ -1100,7 +1100,7 @@ fn draw_jobs_match(
     }
     match (&a.tables, &b.tables) {
         (None, None) => {}
-        (Some((ia, ta)), Some((ib, tb))) if ia == ib && arc_bytes_eq(ta, tb) => {}
+        (Some((ia, la, ta)), Some((ib, lb, tb))) if ia == ib && la == lb && arc_bytes_eq(ta, tb) => {}
         _ => return Err("tables".into()),
     }
     match (&a.geometry, &b.geometry) {
@@ -1208,7 +1208,7 @@ impl PassSnapshot {
 
 #[derive(Default)]
 struct Guard {
-    effective_tables: Option<(u64, std::sync::Arc<[u8]>)>,
+    effective_tables: Option<(u64, u64, std::sync::Arc<[u8]>)>,
     recording: bool,
     holding: bool,
     rec: Vec<HeldOp>,
