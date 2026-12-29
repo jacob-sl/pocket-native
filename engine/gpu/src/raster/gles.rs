@@ -9132,6 +9132,37 @@ impl Gles {
                     }
                     built
                 }
+                Ok(None) if vulkan() && draw.skippable && !shadow_write => {
+                    // On Vulkan/PanVK async prog_build + shader module creation typically takes 1-3ms.
+                    // Wait briefly (<=12ms) for the exact shader instead of dropping visible 3D draws
+                    // for 1-3 frames (eliminates layer flickers in Luigi's Mansion without extra RAM).
+                    let key = (constants, writes_depth, lighting.clone(), vertex);
+                    let since = std::time::Instant::now();
+                    let mut waited = Ok(None);
+                    loop {
+                        #[cfg(feature = "vulkan")]
+                        let in_mods = self.building_modules.contains_key(&key);
+                        #[cfg(not(feature = "vulkan"))]
+                        let in_mods = false;
+                        let in_comp = self.compiler.as_ref().is_some_and(|c| c.pending.contains(&key));
+                        if !in_mods && !in_comp {
+                            break;
+                        }
+                        if in_mods {
+                            waited = self.program(&constants, writes_depth, &lighting, vertex, true, None);
+                            break;
+                        }
+                        if since.elapsed() > std::time::Duration::from_millis(12) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(500));
+                        waited = self.program(&constants, writes_depth, &lighting, vertex, false, None);
+                        if !matches!(waited, Ok(None)) {
+                            break;
+                        }
+                    }
+                    waited
+                }
                 built => built,
             };
             let program = match built {
