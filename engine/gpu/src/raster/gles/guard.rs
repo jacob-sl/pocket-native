@@ -1458,11 +1458,11 @@ impl VkExec {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn guard_scanout_vop2(&mut self, screens: [glow::Texture; 2], dests: [glow::Texture; 2], exts: [(u32, u32); 2], bgr: bool) -> Result<Option<Read>, String> {
+    pub(super) fn guard_scanout_vop2(&mut self, screens: [glow::Texture; 2], dests: [glow::Texture; 2], exts: [(u32, u32); 2], rects: [[i32; 4]; 2], bgr: bool) -> Result<Option<Read>, String> {
         if self.guard_active() {
             self.cancel_guard_if_held("scanout_vop2");
         }
-        self.scanout_vop2(screens, dests, exts, bgr)
+        self.scanout_vop2(screens, dests, exts, rects, bgr)
     }
 
     fn guard_push_op(&mut self, op: HeldOp) -> Result<bool, String> {
