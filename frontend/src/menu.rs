@@ -11,7 +11,7 @@ use crate::profile::{Profile, Under};
 use crate::Typing;
 use zakuro_core::services::dlp::{Download, Session};
 use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
-use crate::settings::{defaults, Advanced, Aspect, AxisCalibration, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, StickCalibration, Stretch, Widescreen, CRASHED_NOTE, StickFilter};
+use crate::settings::{defaults, Advanced, Aspect, AxisCalibration, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, StickCalibration, Stretch, Widescreen, CRASHED_NOTE, StickFilter, RimGrip};
 
 pub const PANEL: [u8; 3] = [13, 20, 32];
 pub const EDGE: [u8; 3] = [40, 110, 210];
@@ -145,6 +145,8 @@ enum Field {
     Invert(usize),
     DeadZone(usize),
     NoiseFilter(usize),
+    RimGrip(usize),
+    RimTurn(usize),
     Calibrate(usize),
     /// a cheat on the cheats page, the import, and where the files go while
     /// there are none.
@@ -760,12 +762,23 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
             ("Microphone", vec![Field::Map(23)]),
             ("", vec![Field::Unmap, Field::Back]),
         ],
-        Page::Sticks => vec![
-            ("Assignment", vec![Field::LeftStick, Field::RightStick, Field::Dpad]),
-            ("Left stick", vec![Field::Invert(0), Field::DeadZone(0), Field::NoiseFilter(0), Field::Calibrate(0)]),
-            ("Right stick", vec![Field::Invert(1), Field::DeadZone(1), Field::NoiseFilter(1), Field::Calibrate(1)]),
-            back,
-        ],
+        Page::Sticks => {
+            let stick_fields = |which: usize| {
+                let mut f = vec![Field::Invert(which), Field::DeadZone(which), Field::NoiseFilter(which)];
+                if settings.noise_filter(which) == StickFilter::RimLock {
+                    f.push(Field::RimGrip(which));
+                    f.push(Field::RimTurn(which));
+                }
+                f.push(Field::Calibrate(which));
+                f
+            };
+            vec![
+                ("Assignment", vec![Field::LeftStick, Field::RightStick, Field::Dpad]),
+                ("Left stick", stick_fields(0)),
+                ("Right stick", stick_fields(1)),
+                back,
+            ]
+        }
         Page::Shortcuts => vec![("", (0..Shortcut::ALL.len()).map(Field::Shortcut).collect()), ("", vec![Field::Unbind, Field::Back])],
         Page::Cheats => match crate::cheats::lock().list.len() {
             0 => vec![("No cheats yet", vec![Field::NoCheats]), ("", vec![Field::Import, Field::Add, Field::Back])],
@@ -950,6 +963,17 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             }
             .into(),
         ),
+        Field::RimGrip(which) => (
+            "Rim grip",
+            match settings.rim_grip(which) {
+                RimGrip::Low => "Low",
+                RimGrip::Medium => "Medium",
+                RimGrip::High => "High",
+                RimGrip::Max => "Max",
+            }
+            .into(),
+        ),
+        Field::RimTurn(which) => ("Turn speed", format!("{} deg", settings.rim_turn(which))),
         Field::Calibrate(which) => ("Calibrate", if settings.calibration(which).is_some() { "Calibrated" } else { "Default" }.into()),
         Field::ReverseTiltX => ("Reverse tilt X", if settings.reverse_tilt_x { "On" } else { "Off" }.into()),
         Field::ReverseTiltY => ("Reverse tilt Y", if settings.reverse_tilt_y { "On" } else { "Off" }.into()),
@@ -1258,6 +1282,15 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             let slot = if which == 0 { &mut settings.left_noise_filter } else { &mut settings.right_noise_filter };
             *slot = step(&[StickFilter::Off, StickFilter::Smooth, StickFilter::Strong, StickFilter::RimLock, StickFilter::AdaptiveMl], *slot, by);
         }
+        Field::RimGrip(which) => {
+            let slot = if which == 0 { &mut settings.left_rim_grip } else { &mut settings.right_rim_grip };
+            *slot = step(&[RimGrip::Low, RimGrip::Medium, RimGrip::High, RimGrip::Max], *slot, by);
+        }
+        Field::RimTurn(which) => {
+            let cur = settings.rim_turn(which);
+            let slot = if which == 0 { &mut settings.left_rim_turn } else { &mut settings.right_rim_turn };
+            *slot = step(&[6u8, 10, 14, 20, 30], cur, by);
+        }
         Field::ReverseTiltX => settings.reverse_tilt_x = !settings.reverse_tilt_x,
         Field::ReverseTiltY => settings.reverse_tilt_y = !settings.reverse_tilt_y,
         Field::TouchControls => settings.touch_controls = !settings.touch_controls,
@@ -1346,6 +1379,8 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Calibrate(_) => "Center and measure full stick travel. Fixes diagonals and drift.",
         Field::DeadZone(_) => "Ignores small stick movement. Raise it if the stick drifts.",
         Field::NoiseFilter(_) => "Drops stick crosstalk spikes. Smooth, Strong, Rim lock, or ML.",
+        Field::RimGrip(_) => "How firmly Rim lock holds the outer ring and boosts diagonals.",
+        Field::RimTurn(_) => "Max turning rate on the rim. Lower is silkier, higher is snappier.",
         Field::ReverseTiltX => "Inverts left-right tilt (L2 + right stick, or the Tilt pad).",
         Field::ReverseTiltY => "Inverts up-down tilt (L2 + right stick, or the Tilt pad).",
         Field::TouchControls => "On-screen buttons. Hidden while a gamepad is in use.",

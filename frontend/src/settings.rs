@@ -341,6 +341,16 @@ pub enum StickFilter {
     AdaptiveMl,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RimGrip {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Max,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickCalibration {
     pub x: AxisCalibration,
@@ -425,6 +435,15 @@ pub struct Settings {
     pub left_noise_filter: StickFilter,
     #[serde(default)]
     pub right_noise_filter: StickFilter,
+    #[serde(default)]
+    pub left_rim_grip: RimGrip,
+    #[serde(default)]
+    pub right_rim_grip: RimGrip,
+    /// max angular step per 60Hz frame (degrees) while locked on the outer rim.
+    #[serde(default = "default_rim_turn")]
+    pub left_rim_turn: u8,
+    #[serde(default = "default_rim_turn")]
+    pub right_rim_turn: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_cal: Option<StickCalibration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,6 +544,10 @@ impl Default for Settings {
             right_dead_zone: 11,
             left_noise_filter: StickFilter::Off,
             right_noise_filter: StickFilter::Off,
+            left_rim_grip: RimGrip::Medium,
+            right_rim_grip: RimGrip::Medium,
+            left_rim_turn: 14,
+            right_rim_turn: 14,
             left_cal: None,
             right_cal: None,
             mapping: BTreeMap::new(),
@@ -554,6 +577,8 @@ impl Default for Settings {
 
 /// a frame cap or fast forward with no limit, kept as a number above any
 /// display's rate, which a version from before shows every frame at.
+fn default_rim_turn() -> u8 { 14 }
+
 pub const UNLIMITED: u32 = 1000;
 
 impl Settings {
@@ -567,6 +592,17 @@ impl Settings {
 
     pub fn noise_filter(&self, which: usize) -> StickFilter {
         if which == 0 { self.left_noise_filter } else { self.right_noise_filter }
+    }
+
+    pub fn rim_grip(&self, which: usize) -> RimGrip {
+        if which == 0 { self.left_rim_grip } else { self.right_rim_grip }
+    }
+
+    pub fn rim_turn(&self, which: usize) -> u8 {
+        match if which == 0 { self.left_rim_turn } else { self.right_rim_turn } {
+            6 | 10 | 14 | 20 | 30 => if which == 0 { self.left_rim_turn } else { self.right_rim_turn },
+            _ => 14,
+        }
     }
 
     /// the settings as this version keeps them: interpolation up to 30 or
@@ -1341,11 +1377,19 @@ mod tests {
         assert_eq!(Settings::default().noise_filter(0), StickFilter::Off);
         assert_eq!(Settings::default().noise_filter(1), StickFilter::Off);
         for f in [StickFilter::Off, StickFilter::Smooth, StickFilter::Strong, StickFilter::RimLock, StickFilter::AdaptiveMl] {
-            let s = Settings { left_noise_filter: f, right_noise_filter: StickFilter::Smooth, ..Settings::default() };
+            let s = Settings {
+                left_noise_filter: f,
+                right_noise_filter: StickFilter::Smooth,
+                left_rim_grip: RimGrip::Max,
+                left_rim_turn: 10,
+                ..Settings::default()
+            };
             let text = toml::to_string(&s).unwrap();
             let back: Settings = toml::from_str(&text).unwrap();
             assert_eq!(back.noise_filter(0), f);
             assert_eq!(back.noise_filter(1), StickFilter::Smooth);
+            assert_eq!(back.rim_grip(0), RimGrip::Max);
+            assert_eq!(back.rim_turn(0), 10);
         }
     }
 
