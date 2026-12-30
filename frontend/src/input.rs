@@ -1022,6 +1022,9 @@ struct StickNoiseFilter {
     center_since: Option<Instant>,
     x_est: f32,
     y_est: f32,
+    r_est: f32,
+    theta_est: f32,
+    omega: f32,
     win_r: std::collections::VecDeque<(Instant, f32)>,
     g_cur: f32,
     ry_offset: f32,
@@ -1047,6 +1050,9 @@ impl StickNoiseFilter {
             center_since: None,
             x_est: 0.0,
             y_est: 0.0,
+            r_est: 0.0,
+            theta_est: 0.0,
+            omega: 0.0,
             win_r: std::collections::VecDeque::with_capacity(32),
             g_cur: 1.0,
             ry_offset: 0.0,
@@ -1071,6 +1077,9 @@ impl StickNoiseFilter {
         self.center_since = None;
         self.x_est = 0.0;
         self.y_est = 0.0;
+        self.r_est = 0.0;
+        self.theta_est = 0.0;
+        self.omega = 0.0;
         self.win_r.clear();
         self.g_cur = 1.0;
         self.ry_offset = 0.0;
@@ -1090,11 +1099,16 @@ impl StickNoiseFilter {
         }
         if !self.initialized {
             self.initialized = true;
-            self.x_est = x;
+            let has_ry0 = mode == StickFilter::RimLock && (prx.abs() + pry.abs() > 10.0) && (prx + pry).abs() < 400.0;
+            let x0 = if has_ry0 { pry.clamp(-1800.0, 1800.0) } else { x };
+            self.x_est = x0;
             self.y_est = y;
+            self.r_est = x0.hypot(y).min(1800.0);
+            self.theta_est = y.atan2(x0);
+            self.omega = 0.0;
             self.prev_raw_x = x;
             self.prev_ry = pry;
-            self.prev_raw = Some((now, x, y));
+            self.prev_raw = Some((now, x0, y));
             self.mlp_prev_y = y;
             self.mlp_prev2_y = y;
             self.mlp_prev_x = x;
@@ -1118,7 +1132,21 @@ impl StickNoiseFilter {
         match mode {
             StickFilter::Off => (x, y),
             StickFilter::RimLock => {
-                // Use 12ms-settled phantom RY as clean X on single-stick 4:1 mux handhelds (RX ~ -RY).
+                // Polar RimLock v2:
+                // 1) Clean X from 12ms-settled phantom RY (RX ~ -RY on single-stick 4:1 mux).
+                // 2) Unilateral MLE (120ms) + safe inverse RC deconvolution (G=1.95).
+                // 3) Polar smoothing on the outer rim (angular slew cap 13.5 deg/frame + stable rim radius)
+                //    so circles glide smoothly with zero 40-deg jumps, while center release stays <=32ms.
+                let wrap_pi = |mut a: f32| {
+                    while a > std::f32::consts::PI {
+                        a -= std::f32::consts::TAU;
+                    }
+                    while a < -std::f32::consts::PI {
+                        a += std::f32::consts::TAU;
+                    }
+                    a
+                };
+
                 let has_ry = (prx.abs() + pry.abs() > 10.0) && (prx + pry).abs() < 400.0;
                 if has_ry
                     && (x - self.prev_raw_x).abs() < 25.0
@@ -1162,13 +1190,13 @@ impl StickNoiseFilter {
                     self.prev_dy = if dt_ms <= 45.0 { dy } else { 0.0 };
                 }
                 let x_pull = x - xc;
-                if has_ry && x_pull.abs() >= 220.0 {
+                if has_ry && x_pull.abs() >= 200.0 {
                     self.last_chatter = Some(now);
                 }
                 self.prev_raw = Some((now, xc, y));
 
                 self.win.push_back((now, xc, y));
-                let window = Duration::from_millis(130);
+                let window = Duration::from_millis(120);
                 while self.win.len() > 1
                     && self.win.front().is_some_and(|(t, _, _)| now.saturating_duration_since(*t) > window)
                 {
@@ -1181,12 +1209,17 @@ impl StickNoiseFilter {
                     self.win_r.clear();
                     self.last_chatter = None;
                     self.g_cur = 1.0;
+                    self.omega = 0.0;
                     self.x_est = xc;
                     self.y_est = y;
+                    self.r_est = xc.hypot(y).min(1800.0);
+                    if self.r_est > 10.0 {
+                        self.theta_est = y.atan2(xc);
+                    }
                     return (xc, y);
                 }
 
-                let in_chatter = self.last_chatter.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(200));
+                let in_chatter = self.last_chatter.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(220));
                 let y_mle = if in_chatter {
                     let mut best_y = y;
                     let mut best_d = (y - xc).abs();
@@ -1203,15 +1236,17 @@ impl StickNoiseFilter {
                 };
 
                 if is_frame_tick {
-                    let g_target = if in_chatter { 1.85 } else { 1.0 };
-                    self.g_cur = 0.7 * self.g_cur + 0.3 * g_target;
+                    let g_target = if in_chatter { 1.95 } else { 1.0 };
+                    self.g_cur = 0.72 * self.g_cur + 0.28 * g_target;
                 }
 
-                // Exact inverse RC-crosstalk deconvolution along differential mode (UR <-> LL):
-                // Y_dec = X_clean + G * (Y_mle - X_clean), guarding against unconfirmed pole flips.
+                // Safe inverse RC deconvolution + angular-momentum continuity across ±X poles.
                 let mut y_dec = xc + self.g_cur * (y_mle - xc);
-                let pull_confirms_flip = x_pull * (y_mle - xc) > 0.0 && x_pull.abs() >= 220.0;
-                if y_dec * y_mle < 0.0 && !pull_confirms_flip {
+                let pull_conf = x_pull * (y_mle - xc) > 0.0 && x_pull.abs() >= 160.0;
+                let theta_pred = wrap_pi(self.theta_est + self.omega);
+                let pred_y_sign = if theta_pred.sin() >= 0.0 { 1.0f32 } else { -1.0 };
+                let omega_conf = self.omega.abs() > 0.045 && (y_dec * pred_y_sign > 0.0) && xc.abs() < 1550.0;
+                if y_dec * y_mle < 0.0 && !(pull_conf || omega_conf) {
                     y_dec = y_mle;
                 }
                 y_dec = y_dec.clamp(-1800.0, 1800.0);
@@ -1222,34 +1257,64 @@ impl StickNoiseFilter {
 
                 let r_cur = xc.hypot(y_dec);
                 self.win_r.push_back((now, r_cur));
-                let r_window = Duration::from_millis(350);
+                let r_window = Duration::from_millis(400);
                 while self.win_r.len() > 1
                     && self.win_r.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > r_window)
                 {
                     self.win_r.pop_front();
                 }
                 let r_env = self.win_r.iter().map(|&(_, r)| r).fold(0.0f32, f32::max);
-                if in_chatter && r_env >= 1500.0 && r_cur < 1450.0 {
-                    let r_rim = r_env.min(1760.0);
+                let on_rim = r_env >= 1450.0 && !at_rim_center;
+
+                if on_rim && in_chatter && r_cur < 1520.0 {
+                    let r_rim = r_env.clamp(1680.0, 1780.0);
                     let y_mag = (r_rim * r_rim - xc.abs().min(r_rim).powi(2)).max(0.0).sqrt();
-                    let sgn = if xc > 300.0 && x_pull < -250.0 {
+                    let sgn = if xc > 250.0 && x_pull < -180.0 {
                         -1.0
-                    } else if xc < -300.0 && x_pull > 250.0 {
+                    } else if xc < -250.0 && x_pull > 180.0 {
                         1.0
-                    } else if y_dec.abs() > 180.0 {
+                    } else if y_dec.abs() > 220.0 && y_dec * xc < 0.0 {
                         if y_dec > 0.0 { 1.0 } else { -1.0 }
-                    } else if self.y_est >= 0.0 {
+                    } else if self.omega.abs() > 0.035 {
+                        pred_y_sign
+                    } else if self.y_est.abs() > 120.0 {
+                        if self.y_est > 0.0 { 1.0 } else { -1.0 }
+                    } else if y_dec >= 0.0 {
                         1.0
                     } else {
                         -1.0
                     };
-                    y_dec = 0.45 * y_dec + 0.55 * (sgn * y_mag);
+                    y_dec = 0.25 * y_dec + 0.75 * (sgn * y_mag);
                 }
 
                 if is_frame_tick {
-                    self.x_est = 0.25 * self.x_est + 0.75 * xc;
-                    let a = if (y_dec - xc).abs() >= (self.y_est - xc).abs() { 0.50 } else { 0.35 };
-                    self.y_est = (1.0 - a) * self.y_est + a * y_dec;
+                    let r_tgt = xc.hypot(y_dec);
+                    if on_rim && r_tgt > 350.0 && self.r_est > 600.0 {
+                        let max_dtheta = 13.5f32.to_radians();
+                        let theta_tgt = y_dec.atan2(xc);
+                        let dtheta = wrap_pi(theta_tgt - self.theta_est);
+                        let step_th = (0.45 * dtheta).clamp(-max_dtheta, max_dtheta);
+                        self.theta_est = wrap_pi(self.theta_est + step_th);
+                        self.omega = 0.75 * self.omega + 0.25 * step_th;
+                        let r_floor = if in_chatter { r_env.min(1780.0) } else { r_tgt };
+                        let r_goal = if in_chatter { r_tgt.max(0.85 * r_floor) } else { r_tgt };
+                        let ar = if r_goal >= self.r_est { 0.55 } else { 0.25 };
+                        self.r_est = ((1.0 - ar) * self.r_est + ar * r_goal.min(1800.0)).min(1800.0);
+                        self.x_est = self.r_est * self.theta_est.cos();
+                        self.y_est = self.r_est * self.theta_est.sin();
+                    } else {
+                        self.x_est = 0.25 * self.x_est + 0.75 * xc;
+                        let a = if (y_dec - xc).abs() >= (self.y_est - xc).abs() { 0.50 } else { 0.35 };
+                        self.y_est = (1.0 - a) * self.y_est + a * y_dec;
+                        self.r_est = self.x_est.hypot(self.y_est).min(1800.0);
+                        if self.r_est > 100.0 {
+                            let new_th = self.y_est.atan2(self.x_est);
+                            self.omega = 0.6 * self.omega + 0.4 * wrap_pi(new_th - self.theta_est);
+                            self.theta_est = new_th;
+                        } else {
+                            self.omega *= 0.5;
+                        }
+                    }
                 }
                 (self.x_est, self.y_est)
             }
