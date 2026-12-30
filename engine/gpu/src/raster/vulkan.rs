@@ -1220,6 +1220,36 @@ pub(crate) fn spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, 
     Ok(relaxed(words, &full.split_whitespace().filter_map(|location| location.parse().ok()).collect::<Vec<_>>()))
 }
 
+/// Validate and write a pre-built `naga::Module` directly to SPIR-V,
+/// bypassing `glsl::Frontend::parse`.
+pub(crate) fn spirv_from_module(
+    stage: naga::ShaderStage,
+    module: &naga::Module,
+    mark_dont_unroll: bool,
+    half_full_locs: Option<&[u32]>,
+) -> Result<Vec<u32>, String> {
+    use naga::back::spv;
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+    let run = || -> Result<Vec<u32>, String> {
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(module)
+            .map_err(|error| error.emit_to_string(""))?;
+        let options = spv::Options {
+            lang_version: (1, 0),
+            flags: spv::WriterFlags::empty(),
+            force_loop_bounding: false,
+            ..spv::Options::default()
+        };
+        let pipeline = spv::PipelineOptions { shader_stage: stage, entry_point: "main".into() };
+        spv::write_vec(module, &info, &options, Some(&pipeline)).map_err(|error| error.to_string())
+    };
+    let words = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|_| Err("naga panicked".to_owned()))?;
+    let words = if mark_dont_unroll { dont_unroll(words) } else { words };
+    let Some(full) = half_full_locs else { return Ok(words) };
+    Ok(relaxed(words, full))
+}
+
 /// SPIR-V's instructions: where each starts, its opcode and its words.
 fn instructions(words: &[u32]) -> Vec<(usize, u32, &[u32])> {
     let mut out = Vec::new();

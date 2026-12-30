@@ -35,6 +35,8 @@ mod prepare;
 mod programs;
 mod sources;
 #[cfg(feature = "vulkan")]
+mod frag_naga;
+#[cfg(feature = "vulkan")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk;
 
@@ -2804,11 +2806,12 @@ fn sim_wait(gl: &glow::Context) {
 
 /// does the clears left for a draw into their surfaces, all of them or the
 /// one surface's.
-fn make_program(gl: &glow::Context, vertex: &str, fragment: &str, cached: Option<&std::path::Path>) -> Result<glow::Program, String> {
+fn make_program_for(gl: &glow::Context, vertex: &str, fragment: &str, cached: Option<&std::path::Path>, pkey: Option<&ProgramKey>) -> Result<glow::Program, String> {
     #[cfg(feature = "vulkan")]
     if vulkan() {
-        return vk(|vk| vk.program(vertex, fragment));
+        return vk(|vk| vk.program_for(vertex, fragment, pkey));
     }
+    let _ = pkey;
     build_program(gl, vertex, fragment, cached)
 }
 
@@ -6089,12 +6092,12 @@ impl Gles {
             self.spirv_ready.remove(&key);
             let name = self.lines.get(&key).copied().or_else(|| self.note_program(&key));
             let (done, result) = std::sync::mpsc::channel();
-            self.building_modules.insert(key, (fingerprint, result));
+            self.building_modules.insert(key.clone(), (fingerprint, result));
             let (v, f) = (compiled, fragment);
             self.worker.post_keeping(move || {
                 let bt0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
                 let res: Result<(), String> = vk(|vk| {
-                    vk.build_program_at(program, &v, &f)?;
+                    vk.build_program_at(program, &v, &f, Some(&key))?;
                     if let Some(name) = name {
                         vk.name_program(program, name);
                     }
@@ -6114,12 +6117,12 @@ impl Gles {
                 return Ok(Some(program));
             }
             disturb();
-            let program = match make_program(&this.gl, &compiled, &fragment, cached.as_deref()) {
+            let program = match make_program_for(&this.gl, &compiled, &fragment, cached.as_deref(), Some(&key)) {
                 Ok(program) => program,
                 Err(error) if error != REFUSED && this.retried.insert(key.clone()) => {
                     log::warn!("{error}");
                     this.make_room("the driver could not build a program");
-                    make_program(&this.gl, &compiled, &fragment, cached.as_deref())?
+                    make_program_for(&this.gl, &compiled, &fragment, cached.as_deref(), Some(&key))?
                 }
                 Err(error) => return Err(error),
             };

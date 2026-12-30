@@ -1492,6 +1492,34 @@ fn spirv(key: u64, stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, S
     kept_spirv(key, || vulkan::spirv(stage, &vulkan_glsl(source)))
 }
 
+/// fragment stage SPIR-V: uses direct Naga IR builder when supported, falling
+/// back seamlessly to the GLSL frontend for rare/exotic shaders.
+fn spirv_frag(key: u64, source: &str, pkey: Option<&ProgramKey>) -> Result<Vec<u32>, String> {
+    kept_spirv(key, || {
+        if let Some((constants, writes_depth, lighting, _)) = pkey {
+            if !crate::switch("ZAKURO_NO_FRAG_NAGA", "disable direct Naga IR builder for fragment shaders") {
+                let pushes = vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(df) = super::frag_naga::build_fragment_module(constants, *writes_depth, lighting, pushes) {
+                    let res = vulkan::spirv_from_module(
+                        naga::ShaderStage::Fragment,
+                        &df.module,
+                        df.dont_unroll,
+                        df.half_full_locs.as_deref(),
+                    );
+                    if res.is_ok() {
+                        if crate::prof::active() {
+                            crate::prof::event(|s| { use std::fmt::Write; let _ = write!(s, "frag_naga key={key:016x} pushes={}", pushes as u8); });
+                        }
+                        return res;
+                    }
+                    log::warn!("frag_naga fallback for {key:016x}: {}", res.unwrap_err());
+                }
+            }
+        }
+        vulkan::spirv(naga::ShaderStage::Fragment, &vulkan_glsl(source))
+    })
+}
+
 /// the same for the renderer's own copies and fills, written for Vulkan
 fn helper_spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
     kept_spirv(source_hash(&["helper", source]), || vulkan::spirv(stage, &source))
@@ -1664,16 +1692,19 @@ pub(super) struct Maker {
 impl Maker {
     /// a program's SPIR-V saved and, where the game is about to draw with it,
     /// a pipeline of it made, which leaves its shaders compiled
-    pub(super) fn make(&self, vertex: &str, fragment: &str, drawn: bool) -> Result<(), String> {
+    pub(super) fn make(&self, pkey: &ProgramKey, vertex: &str, fragment: &str, drawn: bool) -> Result<(), String> {
         let t0 = if crate::prof::active() { crate::prof::now_us() } else { 0 };
         let device = &self.device.device;
         let mut modules = Vec::with_capacity(2);
         let mut made = Ok(());
-        for (key, stage, source) in stages(vertex, fragment) {
-            match spirv(key, stage, &source).and_then(|words| self.device.module(&words)) {
-                Ok(module) => modules.push(module),
-                Err(error) => made = made.and(Err(error)),
-            }
+        let [first, second] = stages(vertex, fragment);
+        match spirv(first.0, first.1, &first.2).and_then(|words| self.device.module(&words)) {
+            Ok(module) => modules.push(module),
+            Err(error) => made = made.and(Err(error)),
+        }
+        match spirv_frag(second.0, &second.2, Some(pkey)).and_then(|words| self.device.module(&words)) {
+            Ok(module) => modules.push(module),
+            Err(error) => made = made.and(Err(error)),
         }
         let t1 = if t0 != 0 { crate::prof::now_us() } else { 0 };
         if let (&[vertex_module, fragment_module], true) = (modules.as_slice(), drawn) {
@@ -3831,12 +3862,16 @@ void main() {
     }
 
     pub(super) fn program(&mut self, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
+        self.program_for(vertex, fragment, None)
+    }
+
+    pub(super) fn program_for(&mut self, vertex: &str, fragment: &str, pkey: Option<&ProgramKey>) -> Result<glow::Program, String> {
         let id = reserve_program_id();
-        self.build_program_at(id, vertex, fragment)?;
+        self.build_program_at(id, vertex, fragment, pkey)?;
         Ok(id)
     }
 
-    pub(super) fn build_program_at(&mut self, id: glow::Program, vertex: &str, fragment: &str) -> Result<(), String> {
+    pub(super) fn build_program_at(&mut self, id: glow::Program, vertex: &str, fragment: &str, pkey: Option<&ProgramKey>) -> Result<(), String> {
         let guard = if self.guarding {
             analyze_shaders(vertex, fragment)
         } else {
@@ -3844,20 +3879,24 @@ void main() {
         };
         let inputs = inputs_of(vertex);
         let [first, second] = stages(vertex, fragment);
-        let vertex = self.module((first.0, first.1, &first.2))?;
-        let fragment = self.module((second.0, second.1, &second.2)).inspect_err(|_| self.let_go(first.0))?;
+        let vertex = self.module_with((first.0, first.1, &first.2), None)?;
+        let fragment = self.module_with((second.0, second.1, &second.2), pkey).inspect_err(|_| self.let_go(first.0))?;
         let stages = [first.0, second.0];
         self.programs.insert(id.0, Program { guard, vertex, fragment, stages, inputs, pipelines: Default::default(), name: None });
         Ok(())
     }
 
     /// a stage's module, shared by the programs with its source
-    fn module(&mut self, (key, stage, source): (u64, naga::ShaderStage, &str)) -> Result<vk::ShaderModule, String> {
+    fn module_with(&mut self, (key, stage, source): (u64, naga::ShaderStage, &str), pkey: Option<&ProgramKey>) -> Result<vk::ShaderModule, String> {
         if let Some((module, _, users)) = self.modules.get_mut(&key) {
             *users += 1;
             return Ok(*module);
         }
-        let words = spirv(key, stage, &source)?;
+        let words = if stage == naga::ShaderStage::Fragment {
+            spirv_frag(key, source, pkey)?
+        } else {
+            spirv(key, stage, source)?
+        };
         let module = self.device.module(&words)?;
         let posonly = if stage == naga::ShaderStage::Vertex {
             let stripped = strip_vertex_varyings(&words);
