@@ -337,6 +337,7 @@ pub enum StickFilter {
     Off,
     Smooth,
     Strong,
+    RimLock,
     AdaptiveMl,
 }
 
@@ -1339,7 +1340,7 @@ mod tests {
     fn stick_noise_filter_defaults_off_and_round_trips() {
         assert_eq!(Settings::default().noise_filter(0), StickFilter::Off);
         assert_eq!(Settings::default().noise_filter(1), StickFilter::Off);
-        for f in [StickFilter::Off, StickFilter::Smooth, StickFilter::Strong, StickFilter::AdaptiveMl] {
+        for f in [StickFilter::Off, StickFilter::Smooth, StickFilter::Strong, StickFilter::RimLock, StickFilter::AdaptiveMl] {
             let s = Settings { left_noise_filter: f, right_noise_filter: StickFilter::Smooth, ..Settings::default() };
             let text = toml::to_string(&s).unwrap();
             let back: Settings = toml::from_str(&text).unwrap();

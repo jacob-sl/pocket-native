@@ -269,8 +269,8 @@ pub struct Pad {
     /// Logical axes in evdev units, before session reach or user settings.
     pub raw_axes: [i32; 8],
     pub raw_ranges: [Option<(i32, i32)>; 8],
-    /// Raw stick (timestamp, x, y) snapshots pushed on SYN_REPORT since last frame.
-    pub stick_samples: [Vec<(Instant, i32, i32)>; 2],
+    /// Raw stick (timestamp, x, y, phantom_rx, phantom_ry) snapshots pushed on SYN_REPORT.
+    pub stick_samples: [Vec<(Instant, i32, i32, i32, i32)>; 2],
     /// the fingers on the screen, each's id and where it is in the layout's
     /// size, from a handheld's touch screen, and those lifted since the
     /// frontend last looked, which it takes as down once.
@@ -550,12 +550,13 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                         if stick_dirty[which] {
                             stick_dirty[which] = false;
                             let base = STICK_AXES[which];
-                            let (rx, ry) = (pad.raw_axes[base], pad.raw_axes[base + 1]);
+                            let (sx, sy) = (pad.raw_axes[base], pad.raw_axes[base + 1]);
+                            let (prx, pry) = if which == 0 { (pad.raw_axes[3], pad.raw_axes[4]) } else { (0, 0) };
                             let q = &mut pad.stick_samples[which];
                             if q.len() >= 32 {
                                 q.remove(0);
                             }
-                            q.push((now, rx, ry));
+                            q.push((now, sx, sy, prx, pry));
                         }
                     }
                 }
@@ -1019,7 +1020,13 @@ struct StickNoiseFilter {
     last_step: Option<(Instant, f32)>,
     last_chatter: Option<Instant>,
     center_since: Option<Instant>,
+    x_est: f32,
     y_est: f32,
+    win_r: std::collections::VecDeque<(Instant, f32)>,
+    g_cur: f32,
+    ry_offset: f32,
+    prev_raw_x: f32,
+    prev_ry: f32,
     initialized: bool,
     mlp_win: std::collections::VecDeque<f32>,
     mlp_prev_y: f32,
@@ -1038,7 +1045,13 @@ impl StickNoiseFilter {
             last_step: None,
             last_chatter: None,
             center_since: None,
+            x_est: 0.0,
             y_est: 0.0,
+            win_r: std::collections::VecDeque::with_capacity(32),
+            g_cur: 1.0,
+            ry_offset: 0.0,
+            prev_raw_x: 0.0,
+            prev_ry: 0.0,
             initialized: false,
             mlp_win: std::collections::VecDeque::with_capacity(10),
             mlp_prev_y: 0.0,
@@ -1056,22 +1069,31 @@ impl StickNoiseFilter {
         self.last_step = None;
         self.last_chatter = None;
         self.center_since = None;
+        self.x_est = 0.0;
         self.y_est = 0.0;
+        self.win_r.clear();
+        self.g_cur = 1.0;
+        self.ry_offset = 0.0;
+        self.prev_raw_x = 0.0;
+        self.prev_ry = 0.0;
         self.initialized = false;
         self.mlp_win.clear();
         self.mlp_last_tick = None;
     }
 
-    fn step(&mut self, mode: StickFilter, now: Instant, x: f32, y: f32, is_frame_tick: bool) -> f32 {
+    fn step(&mut self, mode: StickFilter, now: Instant, x: f32, y: f32, prx: f32, pry: f32, is_frame_tick: bool) -> (f32, f32) {
         if self.mode != mode {
             self.reset(mode);
         }
         if mode == StickFilter::Off {
-            return y;
+            return (x, y);
         }
         if !self.initialized {
             self.initialized = true;
+            self.x_est = x;
             self.y_est = y;
+            self.prev_raw_x = x;
+            self.prev_ry = pry;
             self.prev_raw = Some((now, x, y));
             self.mlp_prev_y = y;
             self.mlp_prev2_y = y;
@@ -1079,7 +1101,7 @@ impl StickNoiseFilter {
             self.mlp_win.push_back((y - x).abs());
             self.mlp_last_tick = Some(now);
             self.win.push_back((now, x, y));
-            return y;
+            return (x, y);
         }
 
         let at_center = x.abs() < 160.0 && y.abs() < 160.0;
@@ -1094,7 +1116,143 @@ impl StickNoiseFilter {
             && self.center_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(32));
 
         match mode {
-            StickFilter::Off => y,
+            StickFilter::Off => (x, y),
+            StickFilter::RimLock => {
+                // Use 12ms-settled phantom RY as clean X on single-stick 4:1 mux handhelds (RX ~ -RY).
+                let has_ry = (prx.abs() + pry.abs() > 10.0) && (prx + pry).abs() < 400.0;
+                if has_ry
+                    && (x - self.prev_raw_x).abs() < 25.0
+                    && (pry - self.prev_ry).abs() < 25.0
+                    && x.abs() < 450.0
+                {
+                    let diff = (pry - x).clamp(-250.0, 250.0);
+                    self.ry_offset = 0.9 * self.ry_offset + 0.1 * diff;
+                }
+                self.prev_raw_x = x;
+                self.prev_ry = pry;
+                let xc = if has_ry { (pry - self.ry_offset).clamp(-1800.0, 1800.0) } else { x };
+                let at_rim_center = xc.abs() < 170.0 && y.abs() < 170.0 && x.abs() < 220.0;
+                if at_rim_center {
+                    if self.center_since.is_none() {
+                        self.center_since = Some(now);
+                    }
+                } else {
+                    self.center_since = None;
+                }
+                let rim_center_ready = at_rim_center
+                    && self.center_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(32));
+
+                if let Some((pt, _px, py)) = self.prev_raw {
+                    let dt_ms = now.saturating_duration_since(pt).as_secs_f32() * 1000.0;
+                    let dy = y - py;
+                    if dy.abs() >= 50.0 {
+                        let accel = (dy - self.prev_dy).abs();
+                        let toward = dy * (xc - py) > 0.0 && (y - xc).abs() < (py - xc).abs();
+                        let sharp = toward && dy.abs() >= 200.0 && accel >= 180.0;
+                        let zigzag = self.last_step.is_some_and(|(lt, ldy)| {
+                            now.saturating_duration_since(lt) <= Duration::from_millis(65)
+                                && dy * ldy < 0.0
+                                && dy.abs().min(ldy.abs()) >= 100.0
+                        });
+                        if sharp || zigzag {
+                            self.last_chatter = Some(now);
+                        }
+                        self.last_step = Some((now, dy));
+                    }
+                    self.prev_dy = if dt_ms <= 45.0 { dy } else { 0.0 };
+                }
+                let x_pull = x - xc;
+                if has_ry && x_pull.abs() >= 220.0 {
+                    self.last_chatter = Some(now);
+                }
+                self.prev_raw = Some((now, xc, y));
+
+                self.win.push_back((now, xc, y));
+                let window = Duration::from_millis(130);
+                while self.win.len() > 1
+                    && self.win.front().is_some_and(|(t, _, _)| now.saturating_duration_since(*t) > window)
+                {
+                    self.win.pop_front();
+                }
+
+                if rim_center_ready {
+                    self.win.clear();
+                    self.win.push_back((now, xc, y));
+                    self.win_r.clear();
+                    self.last_chatter = None;
+                    self.g_cur = 1.0;
+                    self.x_est = xc;
+                    self.y_est = y;
+                    return (xc, y);
+                }
+
+                let in_chatter = self.last_chatter.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(200));
+                let y_mle = if in_chatter {
+                    let mut best_y = y;
+                    let mut best_d = (y - xc).abs();
+                    for &(_, xk, yk) in &self.win {
+                        let d = (yk - xk).abs();
+                        if d > best_d {
+                            best_d = d;
+                            best_y = yk;
+                        }
+                    }
+                    best_y
+                } else {
+                    y
+                };
+
+                if is_frame_tick {
+                    let g_target = if in_chatter { 1.85 } else { 1.0 };
+                    self.g_cur = 0.7 * self.g_cur + 0.3 * g_target;
+                }
+
+                // Exact inverse RC-crosstalk deconvolution along differential mode (UR <-> LL):
+                // Y_dec = X_clean + G * (Y_mle - X_clean), guarding against unconfirmed pole flips.
+                let mut y_dec = xc + self.g_cur * (y_mle - xc);
+                let pull_confirms_flip = x_pull * (y_mle - xc) > 0.0 && x_pull.abs() >= 220.0;
+                if y_dec * y_mle < 0.0 && !pull_confirms_flip {
+                    y_dec = y_mle;
+                }
+                y_dec = y_dec.clamp(-1800.0, 1800.0);
+                if xc.hypot(y_dec) > 1800.0 {
+                    let y_max = (1800.0f32 * 1800.0 - xc.abs().min(1800.0).powi(2)).max(0.0).sqrt();
+                    y_dec = y_dec.clamp(-y_max, y_max);
+                }
+
+                let r_cur = xc.hypot(y_dec);
+                self.win_r.push_back((now, r_cur));
+                let r_window = Duration::from_millis(350);
+                while self.win_r.len() > 1
+                    && self.win_r.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > r_window)
+                {
+                    self.win_r.pop_front();
+                }
+                let r_env = self.win_r.iter().map(|&(_, r)| r).fold(0.0f32, f32::max);
+                if in_chatter && r_env >= 1500.0 && r_cur < 1450.0 {
+                    let r_rim = r_env.min(1760.0);
+                    let y_mag = (r_rim * r_rim - xc.abs().min(r_rim).powi(2)).max(0.0).sqrt();
+                    let sgn = if xc > 300.0 && x_pull < -250.0 {
+                        -1.0
+                    } else if xc < -300.0 && x_pull > 250.0 {
+                        1.0
+                    } else if y_dec.abs() > 180.0 {
+                        if y_dec > 0.0 { 1.0 } else { -1.0 }
+                    } else if self.y_est >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    y_dec = 0.45 * y_dec + 0.55 * (sgn * y_mag);
+                }
+
+                if is_frame_tick {
+                    self.x_est = 0.25 * self.x_est + 0.75 * xc;
+                    let a = if (y_dec - xc).abs() >= (self.y_est - xc).abs() { 0.50 } else { 0.35 };
+                    self.y_est = (1.0 - a) * self.y_est + a * y_dec;
+                }
+                (self.x_est, self.y_est)
+            }
             StickFilter::Smooth | StickFilter::Strong => {
                 let (window_ms, active_ms, ema_toward, ema_away) = match mode {
                     StickFilter::Smooth => (110u64, 140u64, 0.42f32, 0.68f32),
@@ -1134,7 +1292,7 @@ impl StickNoiseFilter {
                     self.win.push_back((now, x, y));
                     self.last_chatter = None;
                     self.y_est = y;
-                    return y;
+                    return (x, y);
                 }
 
                 let target = if self.last_chatter.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(active_ms)) {
@@ -1156,7 +1314,7 @@ impl StickNoiseFilter {
                     let a = if (target - x).abs() >= (self.y_est - x).abs() { ema_away } else { ema_toward };
                     self.y_est = (1.0 - a) * self.y_est + a * target;
                 }
-                self.y_est
+                (x, self.y_est)
             }
             StickFilter::AdaptiveMl => {
                 if center_ready {
@@ -1167,12 +1325,12 @@ impl StickNoiseFilter {
                     self.mlp_prev_x = x;
                     self.y_est = y;
                     self.mlp_last_tick = Some(now);
-                    return y;
+                    return (x, y);
                 }
                 if !is_frame_tick
                     && self.mlp_last_tick.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(12))
                 {
-                    return self.y_est;
+                    return (x, self.y_est);
                 }
                 self.mlp_last_tick = Some(now);
                 let py = self.mlp_prev_y;
@@ -1213,7 +1371,7 @@ impl StickNoiseFilter {
                 self.mlp_prev2_y = py;
                 self.mlp_prev_y = y;
                 self.mlp_prev_x = x;
-                self.y_est
+                (x, self.y_est)
             }
         }
     }
@@ -1239,7 +1397,7 @@ pub fn filter_sticks(
     axes: &mut [i32; 8],
     raw_axes: &mut [i32; 8],
     raw_ranges: &[Option<(i32, i32)>; 8],
-    samples: &[Vec<(Instant, i32, i32)>; 2],
+    samples: &[Vec<(Instant, i32, i32, i32, i32)>; 2],
     settings: &Settings,
 ) {
     let now = Instant::now();
@@ -1262,13 +1420,29 @@ pub fn filter_sticks(
                 Some(cal) => (cal.x.center as f32, cal.y.center as f32),
                 None => ((xmin as f32 + xmax as f32) * 0.5, (ymin as f32 + ymax as f32) * 0.5),
             };
+            let (rxmin, rxmax) = raw_ranges[3].unwrap_or((xmin, xmax));
+            let (rymin, rymax) = raw_ranges[4].unwrap_or((ymin, ymax));
+            let rx_half = ((rxmax as f32 - rxmin as f32) * 0.5).max(1.0);
+            let ry_half = ((rymax as f32 - rymin as f32) * 0.5).max(1.0);
+            let rcx = (rxmin as f32 + rxmax as f32) * 0.5;
+            let rcy = (rymin as f32 + rymax as f32) * 0.5;
             let to_norm_x = |v: i32| (v as f32 - cx) / x_half * 1800.0;
             let to_norm_y = |v: i32| (v as f32 - cy) / y_half * 1800.0;
+            let to_norm_rx = |v: i32| (v as f32 - rcx) / rx_half * 1800.0;
+            let to_norm_ry = |v: i32| (v as f32 - rcy) / ry_half * 1800.0;
             let f = &mut filters[which];
-            for &(ts, sx, sy) in &samples[which] {
-                f.step(mode, ts, to_norm_x(sx), to_norm_y(sy), false);
+            for &(ts, sx, sy, prx, pry) in &samples[which] {
+                let (nrx, nry) = if which == 0 { (to_norm_rx(prx), to_norm_ry(pry)) } else { (0.0, 0.0) };
+                f.step(mode, ts, to_norm_x(sx), to_norm_y(sy), nrx, nry, false);
             }
-            let y_norm = f.step(mode, now, to_norm_x(raw_axes[base]), to_norm_y(raw_axes[base + 1]), true);
+            let (nrx, nry) = if which == 0 { (to_norm_rx(raw_axes[3]), to_norm_ry(raw_axes[4])) } else { (0.0, 0.0) };
+            let (x_norm, y_norm) = f.step(mode, now, to_norm_x(raw_axes[base]), to_norm_y(raw_axes[base + 1]), nrx, nry, true);
+            if mode == StickFilter::RimLock {
+                let x_raw = (cx + x_norm / 1800.0 * x_half).round().clamp(xmin as f32, xmax as f32) as i32;
+                raw_axes[base] = x_raw;
+                axes[base] = ((2.0 * x_raw as f32 - xmin as f32 - xmax as f32) / (xmax as f32 - xmin as f32) * STICK)
+                    .clamp(-STICK, STICK) as i32;
+            }
             let y_raw = (cy + y_norm / 1800.0 * y_half).round().clamp(ymin as f32, ymax as f32) as i32;
             raw_axes[base + 1] = y_raw;
             axes[base + 1] = ((2.0 * y_raw as f32 - ymin as f32 - ymax as f32) / (ymax as f32 - ymin as f32) * STICK)
@@ -2310,28 +2484,33 @@ mod tests {
         use super::{StickFilter, StickNoiseFilter};
         use std::time::{Duration, Instant};
 
-        for mode in [StickFilter::Smooth, StickFilter::Strong, StickFilter::AdaptiveMl] {
+        for mode in [StickFilter::Smooth, StickFilter::Strong, StickFilter::RimLock, StickFilter::AdaptiveMl] {
             let mut f = StickNoiseFilter::new();
             let mut t = Instant::now();
             let step = Duration::from_millis(16);
             for _ in 0..4 {
-                f.step(mode, t, 950.0, -1700.0, true);
+                f.step(mode, t, 950.0, -1700.0, -950.0, 950.0, true);
                 t += step;
             }
-            let spike_out = f.step(mode, t, 950.0, 707.0, true);
+            // In RimLock, even if X_15us collapses toward Y (+92) while RY stays +950, X stays clean!
+            let (x_out, spike_out) = f.step(mode, t, 92.0, 707.0, -950.0, 950.0, true);
             assert!(spike_out < 0.0, "{mode:?} let Y invert sign on spike: {spike_out}");
+            if mode == StickFilter::RimLock {
+                assert!(x_out > 600.0, "RimLock failed to keep clean X from RY: {x_out}");
+            }
             t += step;
-            let spike_out2 = f.step(mode, t, 950.0, 560.0, true);
+            let (_, spike_out2) = f.step(mode, t, 950.0, 560.0, -950.0, 950.0, true);
             assert!(spike_out2 < 0.0, "{mode:?} let Y invert sign on 2nd spike: {spike_out2}");
 
             // Release to center (0, 0) with NO further evdev events, only 60Hz ticks
             t += step;
-            f.step(mode, t, 0.0, 0.0, false);
-            f.step(mode, t, 0.0, 0.0, true);
+            f.step(mode, t, 0.0, 0.0, 0.0, 0.0, false);
+            f.step(mode, t, 0.0, 0.0, 0.0, 0.0, true);
             let mut settled = false;
             for _ in 0..4 {
                 t += step;
-                if f.step(mode, t, 0.0, 0.0, true).abs() < 1.0 {
+                let (xo, yo) = f.step(mode, t, 0.0, 0.0, 0.0, 0.0, true);
+                if xo.abs() < 1.0 && yo.abs() < 1.0 {
                     settled = true;
                     break;
                 }

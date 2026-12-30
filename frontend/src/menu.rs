@@ -945,6 +945,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
                 StickFilter::Off => "Off",
                 StickFilter::Smooth => "Smooth",
                 StickFilter::Strong => "Strong",
+                StickFilter::RimLock => "Rim lock",
                 StickFilter::AdaptiveMl => "Adaptive ML",
             }
             .into(),
@@ -1255,7 +1256,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::NoiseFilter(which) => {
             let slot = if which == 0 { &mut settings.left_noise_filter } else { &mut settings.right_noise_filter };
-            *slot = step(&[StickFilter::Off, StickFilter::Smooth, StickFilter::Strong, StickFilter::AdaptiveMl], *slot, by);
+            *slot = step(&[StickFilter::Off, StickFilter::Smooth, StickFilter::Strong, StickFilter::RimLock, StickFilter::AdaptiveMl], *slot, by);
         }
         Field::ReverseTiltX => settings.reverse_tilt_x = !settings.reverse_tilt_x,
         Field::ReverseTiltY => settings.reverse_tilt_y = !settings.reverse_tilt_y,
@@ -1344,7 +1345,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Invert(_) => "Inverts this stick's axes.",
         Field::Calibrate(_) => "Center and measure full stick travel. Fixes diagonals and drift.",
         Field::DeadZone(_) => "Ignores small stick movement. Raise it if the stick drifts.",
-        Field::NoiseFilter(_) => "Drops Y-axis crosstalk spikes. Smooth, Strong, or Adaptive ML.",
+        Field::NoiseFilter(_) => "Drops stick crosstalk spikes. Smooth, Strong, Rim lock, or ML.",
         Field::ReverseTiltX => "Inverts left-right tilt (L2 + right stick, or the Tilt pad).",
         Field::ReverseTiltY => "Inverts up-down tilt (L2 + right stick, or the Tilt pad).",
         Field::TouchControls => "On-screen buttons. Hidden while a gamepad is in use.",
