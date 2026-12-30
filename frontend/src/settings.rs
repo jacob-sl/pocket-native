@@ -297,6 +297,52 @@ pub struct Player {
     pub address: String,
 }
 
+/// The evdev range identifies the axis. Center and travel are measured in
+/// the same units, before the player's invert and dead zone settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxisCalibration {
+    pub min: i32,
+    pub max: i32,
+    pub center: i32,
+    pub low: i32,
+    pub high: i32,
+}
+
+impl AxisCalibration {
+    pub fn range_ok(self) -> bool {
+        self.min >= -1_000_000 && self.max <= 1_000_000 && self.max.saturating_sub(self.min) >= 64
+    }
+
+    pub fn center_ok(self) -> bool {
+        if !self.range_ok() {
+            return false;
+        }
+        let margin = (self.max - self.min) * 2 / 5;
+        (self.min + margin..=self.max - margin).contains(&self.center)
+    }
+
+    pub fn axis_ok(self) -> bool {
+        self.center_ok()
+            && self.low >= self.min && self.high <= self.max
+            && self.low < self.center && self.high > self.center
+            && (self.center - self.low) * 10 >= (self.center - self.min) * 6
+            && (self.high - self.center) * 10 >= (self.max - self.center) * 6
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickCalibration {
+    pub x: AxisCalibration,
+    pub y: AxisCalibration,
+}
+
+impl StickCalibration {
+    pub fn matches_hw(self, hw_x: (i32, i32), hw_y: (i32, i32)) -> bool {
+        (self.x.min, self.x.max) == hw_x && (self.y.min, self.y.max) == hw_y
+            && self.x.axis_ok() && self.y.axis_ok()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -364,6 +410,10 @@ pub struct Settings {
     /// how far each stick goes before it counts, in percent of its travel.
     pub left_dead_zone: u32,
     pub right_dead_zone: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_cal: Option<StickCalibration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_cal: Option<StickCalibration>,
     /// the buttons of every game, as a game's own are kept, which a game's
     /// own go over one by one.
     #[serde(deserialize_with = "known_keys")]
@@ -458,6 +508,8 @@ impl Default for Settings {
             right_invert: Invert::Off,
             left_dead_zone: 11,
             right_dead_zone: 11,
+            left_cal: None,
+            right_cal: None,
             mapping: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             touch_controls: cfg!(target_os = "android"),
@@ -488,6 +540,14 @@ impl Default for Settings {
 pub const UNLIMITED: u32 = 1000;
 
 impl Settings {
+    pub fn calibration(&self, which: usize) -> Option<StickCalibration> {
+        if which == 0 { self.left_cal } else { self.right_cal }
+    }
+
+    pub fn dead_zone(&self, which: usize) -> u32 {
+        if which == 0 { self.left_dead_zone } else { self.right_dead_zone }
+    }
+
     /// the settings as this version keeps them: interpolation up to 30 or
     /// 60 fps is interpolation on with at least that cap.
     pub fn upgrade(&mut self) {
@@ -1228,6 +1288,46 @@ pub fn write_safely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_checks_both_axes_and_hardware_limits() {
+        let x = AxisCalibration { min: -100, max: 100, center: 0, low: -60, high: 60 };
+        let y = AxisCalibration { min: 0, max: 255, center: 120, low: 12, high: 230 };
+        let cal = StickCalibration { x, y };
+        assert!(cal.matches_hw((-100, 100), (0, 255)));
+        assert!(!cal.matches_hw((-99, 100), (0, 255)));
+        assert!(!cal.matches_hw((-100, 100), (0, 256)));
+        assert!(AxisCalibration { max: -36, ..x }.range_ok());
+        for (min, max) in [(-1_000_001, 1), (0, 1_000_001), (0, 63), (i32::MAX, i32::MIN)] {
+            assert!(!AxisCalibration { min, max, ..x }.range_ok());
+        }
+        for center in [-20, 20] {
+            assert!(AxisCalibration { center, ..x }.center_ok());
+        }
+        for center in [-21, 21] {
+            assert!(!AxisCalibration { center, ..x }.center_ok());
+        }
+        for (low, high) in [(-59, 60), (-60, 59), (-101, 60), (-60, 101), (0, 100), (-100, 0)] {
+            let bad = AxisCalibration { low, high, ..x };
+            assert!(!bad.axis_ok());
+            assert!(!StickCalibration { x: bad, y }.matches_hw((-100, 100), (0, 255)));
+            assert!(!StickCalibration { x, y: bad }.matches_hw((-100, 100), (-100, 100)));
+        }
+    }
+
+    #[test]
+    fn stick_calibration_is_optional_and_round_trips() {
+        let x = AxisCalibration { min: -100, max: 100, center: 0, low: -90, high: 70 };
+        let y = AxisCalibration { center: -5, ..x };
+        let cal = Some(StickCalibration { x, y });
+        for (left_cal, right_cal) in [(None, None), (cal, None), (None, cal), (cal, Some(StickCalibration { x: y, y: x }))] {
+            let settings = Settings { left_cal, right_cal, ..Settings::default() };
+            let text = toml::to_string(&settings).unwrap();
+            assert_eq!(text.contains("left_cal"), left_cal.is_some());
+            assert_eq!(text.contains("right_cal"), right_cal.is_some());
+            assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
+        }
+    }
 
     /// the layouts kept before there was a default: a game left in another
     /// than the last one used has it as its own, and both files read back.

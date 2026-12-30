@@ -137,6 +137,12 @@ impl<'a> Canvas<'a> {
         quad(&mut self.discs, [x - radius, y - radius, x + radius, y + radius], [0.0, 0.0, 1.0, 1.0], color);
     }
 
+    /// A rectangle between discs in draw order (the ordinary boxes go
+    /// behind all discs). Sample the solid center of the disc texture.
+    pub fn fill_on_disc(&mut self, area: [f32; 4], color: [u8; 4]) {
+        quad(&mut self.discs, area, [0.5; 4], color);
+    }
+
     pub fn fill(&mut self, area: [f32; 4], color: [u8; 4]) {
         quad(&mut self.boxes, area, [0.0, 0.0, 1.0, 1.0], color);
     }

@@ -715,7 +715,7 @@ impl App {
             }
             return true;
         }
-        if !self.menu.binding() {
+        if !self.menu.binding() && !self.menu.calibrating() {
             for (stick, key) in LEFT_STICK.into_iter().zip([UP, DOWN, LEFT, RIGHT]) {
                 if keys.contains(&stick) {
                     keys.insert(key);
@@ -741,8 +741,10 @@ impl App {
     }
 
     fn step_menu(&mut self, keys: &HashSet<u16>) -> bool {
+        let calibrating = self.menu.calibrating();
         match self.menu.input(keys, &mut self.settings, &mut self.game, &self.profile) {
             Action::None => return false,
+            Action::Changed if calibrating => settings::save(&self.settings_path, &self.settings),
             Action::Type(asks) => self.typing = Some((asks.keyboard(&self.settings, keys, false), asks)),
             Action::SaveReport => {
                 let id = self.id.clone();
@@ -1307,15 +1309,19 @@ pub fn run(system: &mut System, font: &Font, settings: Settings, settings_path: 
     let (mut redraw, mut drawn) = (true, Instant::now());
     let mut overlay = None;
     while !app.leaves && !input::QUIT.load(std::sync::atomic::Ordering::Relaxed) {
-        let (mut keys, axes, fingers, second_touch) = {
+        let (mut keys, mut axes, raw_axes, raw_ranges, fingers, second_touch) = {
             let mut pad = pad.lock().unwrap();
             let keys: HashSet<u16> = pad.keys.union(&pad.pressed).copied().collect();
             let fingers: Vec<(i32, f32, f32)> = pad.fingers.iter().chain(&pad.lifted).copied().collect();
             pad.pressed.clear();
             pad.lifted.clear();
-            (keys, pad.axes, fingers, pad.second_touch)
+            (keys, pad.axes, pad.raw_axes, pad.raw_ranges, fingers, pad.second_touch)
         };
-        input::stick_keys(&mut keys, &app.held, &axes, &app.settings);
+        input::apply_calibration(&mut axes, &raw_axes, &raw_ranges, &app.settings);
+        redraw |= app.menu.set_stick_raw(raw_axes, raw_ranges);
+        if !app.menu.calibrating() {
+            input::stick_keys(&mut keys, &app.held, &axes, &app.settings);
+        }
         let finger = app.typing.is_some().then(|| crate::on_keyboard(&app.settings, second_touch, &fingers)).flatten();
         redraw |= app.step(keys, finger);
         redraw |= app.poll();
@@ -1588,6 +1594,33 @@ mod tests {
         assert!(!app.leaves && !app.note.is_empty());
         press(&mut app, &[DOWN, X]);
         assert_eq!((app.leaves, app.plays.as_deref()), (true, Some(ONE)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn confirming_a_stick_writes_global_settings_before_leaving_the_page() {
+        let (dir, folders) = card("stick-calibration");
+        let mut app = app(&folders, true);
+        app.open_settings(menu::Page::Sticks);
+        let mut ranges = [None; 8];
+        ranges[3..=4].fill(Some((0, 255)));
+        let sample = |app: &mut App, v| { app.menu.set_stick_raw([0, 0, 0, v, v, 0, 0, 0], ranges); };
+        sample(&mut app, 128);
+        // Only the right stick is available. Its Calibrate row is last.
+        press(&mut app, &[UP, A, A]);
+        assert!(app.menu.calibrating());
+        for v in [12, 241, 128] {
+            sample(&mut app, v);
+        }
+        press(&mut app, &[A]);
+        let saved = || settings::load::<Settings>(&folders.config().join("settings.toml"));
+        let settings = saved();
+        assert!(app.menu.open && !app.menu.calibrating() && settings.left_cal.is_none());
+        let cal = settings.right_cal.unwrap();
+        assert_eq!((cal.x.center, cal.x.low, cal.y.high), (128, 12, 241));
+        press(&mut app, &[A, X, A]);
+        assert!(app.menu.open && saved().right_cal.is_none());
+        assert!(!folders.saves(ONE).join("settings.toml").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

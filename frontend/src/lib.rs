@@ -681,14 +681,18 @@ pub fn run(mut args: Vec<String>) {
     loop {
         let began = Instant::now();
         let saving = zakuro_core::services::host_archive::saving(&data);
-        let (mut keys, mut axes, fingers, second_touch, pad_used, motion) = {
+        let (mut keys, mut axes, raw_axes, raw_ranges, fingers, second_touch, pad_used, motion) = {
             let mut pad = pad.lock().unwrap();
             let keys: HashSet<u16> = pad.keys.union(&pad.pressed).copied().collect();
             let fingers: Vec<(i32, f32, f32)> = pad.fingers.iter().chain(&pad.lifted).copied().collect();
             pad.pressed.clear();
             pad.lifted.clear();
-            (keys, pad.axes, fingers, pad.second_touch, pad.pad_used, pad.motion)
+            (keys, pad.axes, pad.raw_axes, pad.raw_ranges, fingers, pad.second_touch, pad.pad_used, pad.motion)
         };
+        input::apply_calibration(&mut axes, &raw_axes, &raw_ranges, &settings);
+        if menu.set_stick_raw(raw_axes, raw_ranges) {
+            menu_drawn = false;
+        }
         layout::PAD_USED.store(pad_used, std::sync::atomic::Ordering::Relaxed);
         if input::QUIT.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!("asked to quit");
@@ -761,13 +765,15 @@ pub fn run(mut args: Vec<String>) {
         controls.solid(settings.touch_solid);
         let controls_overlay = on_screen.as_ref().map(|held| controls.overlay(&font, held));
         tick += 1;
-        input::stick_keys(&mut keys, &held, &axes, &settings);
+        if !menu.calibrating() {
+            input::stick_keys(&mut keys, &held, &axes, &settings);
+        }
         let tilt = match on_screen.as_ref().and_then(|held| held.tilt) {
             Some((x, y)) => input::reverse_tilt((x, y), &settings),
             None => input::tilt(&keys, &axes, &settings),
         };
         // none while the menu waits for a key to bind
-        let shortcuts = if menu.binding() {
+        let shortcuts = if menu.binding() || menu.calibrating() {
             hotkeys.idle(&keys);
             Vec::new()
         } else {
@@ -836,6 +842,7 @@ pub fn run(mut args: Vec<String>) {
         }
 
         if menu.open || tapped {
+            let calibrating = menu.calibrating();
             let action = if !menu.open {
                 if download_play || no_rom {
                     menu.open = true;
@@ -889,6 +896,10 @@ pub fn run(mut args: Vec<String>) {
                     (fetching, fetch) = (None, menu::Fetch::None);
                     download_play::sweep(&folders, &recompiled);
                     zakuro_core::services::dlp::search(&mut system);
+                    menu_drawn = false;
+                }
+                Action::Changed if calibrating => {
+                    settings::save(&settings_path, &settings);
                     menu_drawn = false;
                 }
                 Action::Changed => {
@@ -1057,7 +1068,11 @@ pub fn run(mut args: Vec<String>) {
                     system.present_panel(layout::shown(&settings), None, overlays(&overlay, &controls_overlay), settings.smooth, None, false);
                     (menu_drawn, menu_controls) = (true, drawn_controls);
                 }
-                std::thread::sleep(frame);
+                if menu.calibrating() {
+                    std::thread::sleep(Duration::from_secs_f64(1.0 / 60.0).saturating_sub(began.elapsed()));
+                } else {
+                    std::thread::sleep(frame);
+                }
                 continue;
             }
         }

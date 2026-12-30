@@ -11,7 +11,7 @@ use crate::profile::{Profile, Under};
 use crate::Typing;
 use zakuro_core::services::dlp::{Download, Session};
 use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
-use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, Stretch, Widescreen, CRASHED_NOTE};
+use crate::settings::{defaults, Advanced, Aspect, AxisCalibration, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, StickCalibration, Stretch, Widescreen, CRASHED_NOTE};
 
 pub const PANEL: [u8; 3] = [13, 20, 32];
 pub const EDGE: [u8; 3] = [40, 110, 210];
@@ -144,6 +144,7 @@ enum Field {
     /// the left stick's or the right one's.
     Invert(usize),
     DeadZone(usize),
+    Calibrate(usize),
     /// a cheat on the cheats page, the import, and where the files go while
     /// there are none.
     Cheat(usize),
@@ -299,7 +300,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::SaveReport | Field::Compatible | Field::Defaults | Field::Usual | Field::ImportMod | Field::DownloadPlay | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
+        matches!(self, Field::Calibrate(_) | Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::SaveReport | Field::Compatible | Field::Defaults | Field::Usual | Field::ImportMod | Field::DownloadPlay | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
     }
 }
 
@@ -371,11 +372,156 @@ pub struct Menu {
     all_games: bool,
     /// a row waiting for the key or combo to bind.
     binding: Option<Binding>,
+    raw_axes: [i32; 8],
+    raw_ranges: [Option<(i32, i32)>; 8],
+    calibrating: Option<StickWizard>,
     /// what the help line says in place of the help, until the next key.
     said: Option<&'static str>,
     /// the save state slot picked, from 0, and when each was saved.
     slot: usize,
     slots: [Option<std::time::SystemTime>; STATE_SLOTS],
+}
+
+struct StickWizard {
+    which: usize,
+    measuring: bool,
+    reset: bool,
+    x: AxisCalibration,
+    y: AxisCalibration,
+    raw: [i32; 2],
+}
+
+impl StickWizard {
+    fn new(which: usize, axes: [i32; 8], ranges: &[Option<(i32, i32)>; 8], settings: &Settings) -> Option<Self> {
+        let [rx, ry] = input::stick_ranges(ranges, which)?;
+        let axis = |(min, max): (i32, i32)| AxisCalibration {
+            min, max, center: min.midpoint(max), low: min, high: max,
+        };
+        let cal = settings.calibration(which).filter(|cal| cal.matches_hw(rx, ry));
+        let StickCalibration { x, y } = cal.unwrap_or_else(|| StickCalibration { x: axis(rx), y: axis(ry) });
+        if !x.range_ok() || !y.range_ok() {
+            return None;
+        }
+        let mut wizard = Self { which, measuring: false, reset: false, x, y, raw: [0; 2] };
+        wizard.sample(axes);
+        Some(wizard)
+    }
+
+    fn ranges(&self) -> [(i32, i32); 2] {
+        [(self.x.min, self.x.max), (self.y.min, self.y.max)]
+    }
+
+    fn sample(&mut self, axes: [i32; 8]) {
+        let base = input::STICK_AXES[self.which];
+        for (i, axis) in [&mut self.x, &mut self.y].into_iter().enumerate() {
+            let raw = axes[base + i].clamp(axis.min, axis.max);
+            self.raw[i] = raw;
+            if self.measuring && !self.reset {
+                axis.low = axis.low.min(raw);
+                axis.high = axis.high.max(raw);
+            }
+        }
+    }
+
+    fn centered(&self) -> bool {
+        [self.x, self.y].into_iter().zip(self.raw).all(|(axis, raw)| {
+            if self.measuring {
+                (raw - axis.center).abs() <= (axis.max - axis.min) / 20
+            } else {
+                AxisCalibration { center: raw, ..axis }.center_ok()
+            }
+        })
+    }
+
+    fn start(&mut self) {
+        for (axis, raw) in [&mut self.x, &mut self.y].into_iter().zip(self.raw) {
+            (axis.center, axis.low, axis.high) = (raw, raw, raw);
+        }
+        self.measuring = true;
+    }
+
+    fn complete(&self) -> bool {
+        self.measuring && self.x.axis_ok() && self.y.axis_ok()
+    }
+
+    fn reach(&self, dir: usize) -> i32 {
+        if !self.measuring { return 0; }
+        let axis = [self.x, self.y][dir / 2];
+        if dir % 2 == 0 {
+            (axis.center - axis.low) * 100 / (axis.center - axis.min)
+        } else {
+            (axis.high - axis.center) * 100 / (axis.max - axis.center)
+        }
+    }
+
+    fn instruction(&self) -> &'static str {
+        if self.reset {
+            "Reset stick calibration? Press A to confirm, B to cancel"
+        } else if !self.measuring {
+            "Release the stick at center, then press A"
+        } else if !self.complete() {
+            "Rotate the stick all the way around"
+        } else if !self.centered() {
+            "Release the stick back to center"
+        } else {
+            "Ready! Press A to save"
+        }
+    }
+
+    fn draw(&self, canvas: &mut Canvas, dead: u32) {
+        const GOOD: [u8; 3] = [102, 222, 156];
+        const CYAN: [u8; 3] = [79, 223, 244];
+        const GRAY: [u8; 3] = [164, 174, 188];
+        const R: f32 = 110.0;
+        const CENTER: [f32; 2] = [320.0, 245.0];
+        fn centered(canvas: &mut Canvas, face: usize, text: &str, x: f32, y: f32, color: [u8; 3]) {
+            canvas.text(face, text, x - canvas.measure(face, text) * 0.5, y, rgba(color, 255), false);
+        }
+        fn ring(canvas: &mut Canvas, radius: f32, color: [u8; 3]) {
+            if radius > 0.0 {
+                canvas.disc(CENTER, radius, rgba(color, 255));
+                canvas.disc(CENTER, (radius - 2.5).max(0.0), rgba(PANEL, 255));
+            }
+        }
+
+        canvas.fill([0.0, 0.0, 640.0, 480.0], rgba([0, 0, 0], 150));
+        canvas.fill([60.0, 16.0, 580.0, 464.0], rgba(PANEL, 255));
+        canvas.fill([60.0, 16.0, 580.0, 54.0], rgba(HEADER, 255));
+        canvas.outline([60.0, 16.0, 580.0, 464.0], 2.0, rgba(EDGE, 255));
+        let title = if self.which == 0 { "Calibrate left stick" } else { "Calibrate right stick" };
+        centered(canvas, BIG, title, 320.0, 25.0, TEXT);
+        let ready = !self.reset && self.centered() && (!self.measuring || self.complete());
+        centered(canvas, BIG, self.instruction(), 320.0, 68.0, if ready { GOOD } else { WARNING });
+
+        ring(canvas, R, ACCENT);
+        ring(canvas, R * dead.min(90) as f32 / 100.0, DIM);
+        for rect in [[210.0, 244.0, 430.0, 246.0], [319.0, 135.0, 321.0, 355.0]] {
+            canvas.fill_on_disc(rect, rgba([48, 70, 99], 255));
+        }
+        for (dir, (label, x, y)) in [("L", 150.0, 235.0), ("R", 490.0, 235.0), ("U", 320.0, 101.0), ("D", 320.0, 369.0)].into_iter().enumerate() {
+            let pct = self.reach(dir);
+            centered(canvas, BIG, &format!("{label}: {pct}%"), x, y, if pct >= 60 { GOOD } else { DIM });
+        }
+
+        let raw = |a: AxisCalibration, v: i32| (2 * v - a.min - a.max) as f32 / (a.max - a.min) as f32;
+        let point = |(x, y): (f32, f32)| [CENTER[0] + R * x, CENTER[1] + R * y];
+        let physical = input::radial(raw(self.x, self.raw[0]), raw(self.y, self.raw[1]), 0, None);
+        canvas.disc(point(physical), 9.0, rgba(GRAY, 255));
+        // Until each side has enough travel, use its nominal limit. A tiny
+        // first movement should not appear to be a full push.
+        let preview = |mut a: AxisCalibration, v, dir| {
+            if self.measuring && self.reach(dir) < 60 { a.low = a.min; }
+            if self.measuring && self.reach(dir + 1) < 60 { a.high = a.max; }
+            input::scale_axis(a, v)
+        };
+        let calibrated = input::radial(preview(self.x, self.raw[0], 0), preview(self.y, self.raw[1], 2), dead, None);
+        canvas.disc(point(calibrated), 6.0, rgba(CYAN, 255));
+        centered(canvas, SMALL, "Raw", 204.0, 402.0, GRAY);
+        centered(canvas, SMALL, &format!("Dead zone {dead}%"), 320.0, 402.0, DIM);
+        centered(canvas, SMALL, "Calibrated", 436.0, 402.0, CYAN);
+        canvas.fill([76.0, 429.0, 564.0, 430.0], rgba(HEADER, 255));
+        centered(canvas, SMALL, "A  confirm    X  reset    B  cancel", 320.0, 438.0, TEXT);
+    }
 }
 
 pub const STATE_SLOTS: usize = 3;
@@ -615,8 +761,8 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
         ],
         Page::Sticks => vec![
             ("Assignment", vec![Field::LeftStick, Field::RightStick, Field::Dpad]),
-            ("Left stick", vec![Field::Invert(0), Field::DeadZone(0)]),
-            ("Right stick", vec![Field::Invert(1), Field::DeadZone(1)]),
+            ("Left stick", vec![Field::Invert(0), Field::DeadZone(0), Field::Calibrate(0)]),
+            ("Right stick", vec![Field::Invert(1), Field::DeadZone(1), Field::Calibrate(1)]),
             back,
         ],
         Page::Shortcuts => vec![("", (0..Shortcut::ALL.len()).map(Field::Shortcut).collect()), ("", vec![Field::Unbind, Field::Back])],
@@ -653,12 +799,13 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
 
 /// the same with the fields that do something on this handheld, a section
 /// left with none gone.
-fn sections(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static str, Vec<Field>)> {
+fn sections(page: Page, profile: &Profile, settings: &Settings, ranges: &[Option<(i32, i32)>; 8]) -> Vec<(&'static str, Vec<Field>)> {
     let app = profile.under != Under::Game;
     // with no game there is none to place screens in, to start again or to go back to
     let fits = |field: Field| match field {
         Field::Back | Field::EditLayout | Field::EditControls | Field::Restart => !app,
         Field::Layer => profile.under != Under::AllGames,
+        Field::Calibrate(which) => input::stick_ranges(ranges, which).is_some(),
         Field::ImportMod => app,
         _ => true,
     };
@@ -672,8 +819,9 @@ fn sections(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static
         .collect()
 }
 
+#[cfg(test)]
 fn fields(page: Page, profile: &Profile, settings: &Settings) -> Vec<Field> {
-    sections(page, profile, settings).into_iter().flat_map(|(_, fields)| fields).collect()
+    Menu { page, ..Menu::default() }.fields(profile, settings)
 }
 
 fn step<T: Copy + PartialEq>(values: &[T], current: T, by: isize) -> T {
@@ -789,7 +937,8 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             }
             .into(),
         ),
-        Field::DeadZone(which) => ("Dead zone", format!("{}%", if which == 0 { settings.left_dead_zone } else { settings.right_dead_zone })),
+        Field::DeadZone(which) => ("Dead zone", format!("{}%", settings.dead_zone(which))),
+        Field::Calibrate(which) => ("Calibrate", if settings.calibration(which).is_some() { "Calibrated" } else { "Default" }.into()),
         Field::ReverseTiltX => ("Reverse tilt X", if settings.reverse_tilt_x { "On" } else { "Off" }.into()),
         Field::ReverseTiltY => ("Reverse tilt Y", if settings.reverse_tilt_y { "On" } else { "Off" }.into()),
         Field::TouchControls => ("Touch controls", if settings.touch_controls { "On" } else { "Off" }.into()),
@@ -1144,7 +1293,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus => {}
         Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::Accept => {}
-        Field::ImportMod | Field::DownloadPlay => {}
+        Field::Calibrate(_) | Field::ImportMod | Field::DownloadPlay => {}
         Field::Resume | Field::StateSlot | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::SaveReport | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
@@ -1178,6 +1327,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Dpad => "What the d-pad controls. A shortcut switches it in game.",
         Field::RightStick => "What the right stick controls. A shortcut switches it in game.",
         Field::Invert(_) => "Inverts this stick's axes.",
+        Field::Calibrate(_) => "Center and measure full stick travel. Fixes diagonals and drift.",
         Field::DeadZone(_) => "Ignores small stick movement. Raise it if the stick drifts.",
         Field::ReverseTiltX => "Inverts left-right tilt (L2 + right stick, or the Tilt pad).",
         Field::ReverseTiltY => "Inverts up-down tilt (L2 + right stick, or the Tilt pad).",
@@ -1530,6 +1680,7 @@ impl Menu {
         if self.page != Page::Main {
             self.cursor = 0;
         }
+        self.calibrating = None;
         (self.open, self.page, self.confirm, self.binding, self.said) = (true, Page::Main, None, None, None);
     }
 
@@ -1553,12 +1704,62 @@ impl Menu {
         self.open && self.binding.is_some()
     }
 
+    fn fields(&self, profile: &Profile, settings: &Settings) -> Vec<Field> {
+        sections(self.page, profile, settings, &self.raw_ranges).into_iter().flat_map(|(_, fields)| fields).collect()
+    }
+
+    pub fn calibrating(&self) -> bool {
+        self.calibrating.is_some()
+    }
+
+    /// Returns whether the visible menu needs repainting.
+    pub fn set_stick_raw(&mut self, axes: [i32; 8], ranges: [Option<(i32, i32)>; 8]) -> bool {
+        let changed = self.raw_ranges != ranges;
+        self.raw_axes = axes;
+        self.raw_ranges = ranges;
+        if let Some(wizard) = &mut self.calibrating {
+            let which = wizard.which;
+            if input::stick_ranges(&ranges, which) == Some(wizard.ranges()) {
+                wizard.sample(axes);
+            } else {
+                self.calibrating = None;
+                self.said = Some("Stick disconnected or range changed");
+            }
+            return true;
+        }
+        changed && self.page == Page::Sticks
+    }
+
+    fn calibrate(&mut self, a: bool, b: bool, x: bool, settings: &mut Settings) -> Action {
+        let Some(wizard) = &mut self.calibrating else { return Action::None };
+        if b {
+            if wizard.reset {
+                wizard.reset = false;
+            } else {
+                self.calibrating = None;
+            }
+        } else if x {
+            wizard.reset = !wizard.reset;
+        } else if a && (wizard.reset || wizard.centered()) {
+            if !wizard.reset && !wizard.measuring {
+                wizard.start();
+            } else if wizard.reset || wizard.complete() {
+                let slot = if wizard.which == 0 { &mut settings.left_cal } else { &mut settings.right_cal };
+                *slot = (!wizard.reset).then_some(StickCalibration { x: wizard.x, y: wizard.y });
+                self.said = Some(if wizard.reset { "Stick calibration reset" } else { "Stick calibrated" });
+                self.calibrating = None;
+                return Action::Changed;
+            }
+        }
+        Action::Redraw
+    }
+
     /// back up a page, onto the entry that opened this one.
     fn back(&mut self, profile: &Profile, settings: &Settings) -> Action {
         let from = self.page;
         let to = if self.root == Page::OneGame && matches!(from, Page::Filters | Page::Advanced) { self.root } else { from.parent() };
         (self.page, self.confirm) = (to, None);
-        self.cursor = fields(self.page, profile, settings).iter().position(|&field| field == Field::Open(from) || (from, field) == (Page::Adding, Field::Add)).unwrap_or(0);
+        self.cursor = self.fields(profile, settings).iter().position(|&field| field == Field::Open(from) || (from, field) == (Page::Adding, Field::Add)).unwrap_or(0);
         Action::Redraw
     }
 
@@ -1571,14 +1772,14 @@ impl Menu {
         }
         let row = shelf.rows.iter().position(|row| *row == crate::filters::Row::Folder(from.clone()));
         drop(shelf);
-        self.cursor = fields(self.page, profile, settings).iter().position(|&field| row.map(Field::Filter) == Some(field)).unwrap_or(0);
+        self.cursor = self.fields(profile, settings).iter().position(|&field| row.map(Field::Filter) == Some(field)).unwrap_or(0);
         Action::Redraw
     }
 
     /// the page of the cheats typed in, on Add.
     pub fn adding(&mut self, profile: &Profile, settings: &Settings) {
         (self.page, self.confirm) = (Page::Adding, None);
-        self.cursor = fields(self.page, profile, settings).iter().position(|&field| field == Field::Save).unwrap_or(0);
+        self.cursor = self.fields(profile, settings).iter().position(|&field| field == Field::Save).unwrap_or(0);
     }
 
     /// the keys held this frame, d-pad presses repeating while held.
@@ -1603,7 +1804,10 @@ impl Menu {
         let (a, b, x) = (pressed(A), pressed(B), pressed(X));
         let said = if keys.iter().any(|key| !self.last.contains(key)) { self.said.take() } else { None };
         self.last = keys.clone();
-        let fields = fields(self.page, profile, settings);
+        if self.calibrating() {
+            return self.calibrate(a, b, x, settings);
+        }
+        let fields = self.fields(profile, settings);
         self.cursor = self.cursor.min(fields.len() - 1);
         let field = fields[self.cursor];
         match direction.filter(|_| repeat) {
@@ -1726,7 +1930,7 @@ impl Menu {
             Field::Blocked(_) => {
                 self.confirm = None;
                 self.change(field, 1, settings, game, profile);
-                self.cursor = self.cursor.min(crate::menu::fields(self.page, profile, settings).len().saturating_sub(1));
+                self.cursor = self.cursor.min(self.fields(profile, settings).len().saturating_sub(1));
                 Action::Changed
             }
             Field::Peer(_) | Field::Identity | Field::Usual => {
@@ -1745,8 +1949,15 @@ impl Menu {
             // the cheats added go above, the cursor stays on the import
             Field::Import => {
                 change(field, 1, settings, game, profile);
-                self.cursor = crate::menu::fields(self.page, profile, settings).iter().position(|&field| field == Field::Import).unwrap_or(0);
+                self.cursor = self.fields(profile, settings).iter().position(|&field| field == Field::Import).unwrap_or(0);
                 Action::Changed
+            }
+            Field::Calibrate(which) => {
+                self.calibrating = StickWizard::new(which, self.raw_axes, &self.raw_ranges, settings);
+                if self.calibrating.is_none() {
+                    self.said = Some("Invalid stick range");
+                }
+                Action::Redraw
             }
             Field::Map(_) | Field::Shortcut(_) => {
                 self.binding = Some(Binding { field, since: Instant::now(), held: Vec::new(), most: Vec::new(), shown: WAIT.as_secs() });
@@ -1761,7 +1972,7 @@ impl Menu {
             Field::Save => {
                 let first = crate::cheats::lock().add();
                 self.page = Page::Cheats;
-                self.cursor = crate::menu::fields(self.page, profile, settings).iter().position(|&field| first.map_or(field == Field::Add, |first| field == Field::Cheat(first))).unwrap_or(0);
+                self.cursor = self.fields(profile, settings).iter().position(|&field| first.map_or(field == Field::Add, |first| field == Field::Cheat(first))).unwrap_or(0);
                 Action::Redraw
             }
             field => {
@@ -1865,6 +2076,9 @@ impl Menu {
                 let (combos, set) = shortcut(index, settings);
                 (SHORTCUTS[index].0.to_owned(), combos, !set)
             }
+            Field::Calibrate(which) if settings.calibration(which).is_some_and(|cal| {
+                !input::stick_ranges(&self.raw_ranges, which).is_some_and(|[x, y]| cal.matches_hw(x, y))
+            }) => ("Calibrate".into(), "Default".into(), false),
             Field::Layer => ("Apply to".into(), if self.all_games { "All games" } else { "This game" }.into(), false),
             Field::StateSlot => {
                 let saved = self.slots[self.slot].map_or_else(|| "Empty".to_owned(), saved_at);
@@ -1904,6 +2118,9 @@ impl Menu {
     }
 
     pub fn draw(&self, canvas: &mut Canvas, settings: &Settings, game: &GameSettings, profile: &Profile, title: &str) {
+        if let Some(wizard) = &self.calibrating {
+            return wizard.draw(canvas, settings.dead_zone(wizard.which));
+        }
         if profile.under != Under::Game {
             return self.draw_page(canvas, settings, game, profile, title);
         }
@@ -1972,7 +2189,7 @@ impl Menu {
         // from the top of the list, scrolled to keep the selected field in view
         let mut rows = Vec::new();
         let (mut y, mut index, mut selected) = (0.0, 0, 0.0);
-        for (section, fields) in sections(self.page, profile, settings) {
+        for (section, fields) in sections(self.page, profile, settings, &self.raw_ranges) {
             y += 3.0;
             if !section.is_empty() {
                 rows.push((y, None, section));
@@ -2069,7 +2286,7 @@ impl Menu {
 
     /// two lines on the field on.
     fn draw_help(&self, canvas: &mut Canvas, [left, top, right]: [f32; 3], settings: &Settings, game: &GameSettings, profile: &Profile) {
-        if let Some(&field) = fields(self.page, profile, settings).get(self.cursor) {
+        if let Some(&field) = self.fields(profile, settings).get(self.cursor) {
             let (text, color) = match (&self.binding, self.said) {
                 (Some(Binding { field: Field::Shortcut(_), .. }), _) => (BIND_COMBO.into(), WARNING),
                 (Some(_), _) => (BIND_KEY.into(), WARNING),
@@ -2374,6 +2591,109 @@ pub mod tests {
 
     fn select(menu: &mut Menu, field: Field, profile: &Profile) {
         menu.cursor = fields(menu.page, profile, &Settings::default()).iter().position(|&at| at == field).unwrap();
+    }
+
+    #[test]
+    fn stick_wizard_measures_four_sides_and_requires_a_return_to_center() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let mut menu = Menu { open: true, page: Page::Sticks, ..Menu::default() };
+        let sample = |menu: &mut Menu, x, y| {
+            let mut ranges = [None; 8];
+            ranges[..2].fill(Some((0, 200)));
+            menu.set_stick_raw([x, y, 0, 0, 0, 0, 0, 0], ranges);
+        };
+        assert!(!menu.fields(&profile, &settings).contains(&Field::Calibrate(0)));
+        sample(&mut menu, 180, 100);
+        let fields = menu.fields(&profile, &settings);
+        assert!(!fields.contains(&Field::Calibrate(1)));
+        menu.cursor = fields.iter().position(|&f| f == Field::Calibrate(0)).unwrap();
+        let mut tap = |menu: &mut Menu, key, settings: &mut Settings| press(menu, key, settings, &mut game, &profile);
+        tap(&mut menu, A, &mut settings);
+        tap(&mut menu, A, &mut settings);
+        assert!(!menu.calibrating.as_ref().unwrap().measuring);
+        sample(&mut menu, 105, 100);
+        tap(&mut menu, A, &mut settings);
+        assert!(menu.calibrating.as_ref().unwrap().measuring);
+        tap(&mut menu, X, &mut settings);
+        sample(&mut menu, 0, 200);
+        tap(&mut menu, B, &mut settings);
+        assert_eq!(menu.calibrating.as_ref().unwrap().reach(0), 0);
+        for (x, y) in [(21, 100), (181, 100), (105, 30), (105, 159), (105, 100)] {
+            sample(&mut menu, x, y);
+        }
+        tap(&mut menu, A, &mut settings);
+        assert!(menu.calibrating() && settings.left_cal.is_none());
+        sample(&mut menu, 105, 160);
+        let wizard = menu.calibrating.as_ref().unwrap();
+        assert!(wizard.complete() && !wizard.centered());
+        assert_eq!([0, 1, 2, 3].map(|dir| wizard.reach(dir)), [80, 80, 70, 60]);
+        tap(&mut menu, A, &mut settings);
+        assert!(menu.calibrating() && settings.left_cal.is_none());
+        sample(&mut menu, 116, 100);
+        assert!(!menu.calibrating.as_ref().unwrap().centered());
+        sample(&mut menu, 115, 100);
+        assert!(matches!(tap(&mut menu, A, &mut settings), Action::Changed));
+        assert!(!menu.calibrating() && menu.page == Page::Sticks);
+        assert_eq!(menu.said, Some("Stick calibrated"));
+        let saved = settings.left_cal.unwrap();
+        assert_eq!(saved.x, AxisCalibration { min: 0, max: 200, center: 105, low: 21, high: 181 });
+        assert_eq!(saved.y, AxisCalibration { min: 0, max: 200, center: 100, low: 30, high: 160 });
+        tap(&mut menu, A, &mut settings);
+        tap(&mut menu, A, &mut settings);
+        sample(&mut menu, 0, 0);
+        tap(&mut menu, B, &mut settings);
+        assert!(!menu.calibrating() && settings.left_cal == Some(saved));
+        tap(&mut menu, A, &mut settings);
+        tap(&mut menu, X, &mut settings);
+        assert!(matches!(tap(&mut menu, A, &mut settings), Action::Changed));
+        assert_eq!(menu.said, Some("Stick calibration reset"));
+        assert!(!menu.calibrating() && settings.left_cal.is_none());
+    }
+
+    #[test]
+    fn right_stick_wizard_tracks_its_own_axes_and_aborts_on_range_change() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let mut menu = Menu { open: true, page: Page::Sticks, ..Menu::default() };
+        let mut ranges = [None; 8];
+        ranges[3] = Some((-100, 100));
+        menu.set_stick_raw([0; 8], ranges);
+        assert!(!menu.fields(&profile, &settings).contains(&Field::Calibrate(1)));
+        ranges[4] = Some((0, 255));
+        menu.set_stick_raw([0, 0, 0, -5, 128, 0, 0, 0], ranges);
+        menu.cursor = menu.fields(&profile, &settings).iter().position(|&f| f == Field::Calibrate(1)).unwrap();
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!(menu.calibrating.as_ref().unwrap().raw, [-5, 128]);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        ranges[4] = Some((-100, 100));
+        assert!(menu.set_stick_raw([0; 8], ranges));
+        assert!(!menu.calibrating());
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn radar_and_its_instructions_fit_the_panel() {
+        let font = Font::load();
+        let settings = Settings::default();
+        for which in 0..2 {
+            let mut wizard = StickWizard::new(which, [0; 8], &[Some((-100, 100)); 8], &settings).unwrap();
+            for step in 0..5 {
+                match step {
+                    1 => wizard.start(),
+                    2 => { wizard.sample([-100; 8]); wizard.sample([100; 8]); }
+                    3 => wizard.sample([0; 8]),
+                    4 => wizard.reset = true,
+                    _ => {}
+                }
+                let mut canvas = Canvas::new(&font, (640, 480));
+                assert!(canvas.measure(BIG, wizard.instruction()) <= 496.0, "{}", wizard.instruction());
+                wizard.draw(&mut canvas, 11);
+                let overlay = canvas.finish();
+                for vertex in &overlay.meshes[2].vertices {
+                    let [x, y] = vertex.position;
+                    assert!((62.0..578.0).contains(&x) && (18.0..462.0).contains(&y));
+                }
+            }
+        }
     }
 
     /// every field's help fits the two lines under the list.
@@ -2698,7 +3018,7 @@ pub mod tests {
         let (gles, vulkan) = (Settings::default(), Settings { renderer: Some(Renderer::Vulkan), ..Settings::default() });
         assert_eq!((takes_vulkan(&gles), takes_vulkan(&vulkan)), (zakuro_gpu::VULKAN_BUILT, zakuro_gpu::VULKAN_BUILT));
         assert!(!useful(Field::GpuDriver, &gles));
-        let graphics = sections(Page::Device, &profile, &gles).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
+        let graphics = sections(Page::Device, &profile, &gles, &[None; 8]).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
         assert_eq!(graphics, Some(vec![Field::Renderer]));
         if !zakuro_gpu::VULKAN_BUILT {
             assert!(!useful(Field::GpuDriver, &vulkan));

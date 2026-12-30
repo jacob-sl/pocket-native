@@ -5,12 +5,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zakuro_core::services::hid::PadState;
 
-use crate::settings::{Buttons, Dpad, Invert, Key, RightStick, Settings, Speed, Stick};
+use crate::settings::{AxisCalibration, Buttons, Dpad, Invert, Key, RightStick, Settings, Speed, Stick};
 
 pub const A: u16 = 305;
 pub const B: u16 = 304;
@@ -265,6 +266,9 @@ pub struct Pad {
     /// once: a phone's back gesture comes down and up at once.
     pub pressed: HashSet<u16>,
     pub axes: [i32; 8],
+    /// Logical axes in evdev units, before session reach or user settings.
+    pub raw_axes: [i32; 8],
+    pub raw_ranges: [Option<(i32, i32)>; 8],
     /// the fingers on the screen, each's id and where it is in the layout's
     /// size, from a handheld's touch screen, and those lifted since the
     /// frontend last looked, which it takes as down once.
@@ -425,7 +429,8 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
             log::error!("could not open {path}");
             return;
         };
-        let ranges: [Option<(i32, i32)>; 6] = std::array::from_fn(|axis| axis_range(&device, axis));
+        let initial: [_; 6] = std::array::from_fn(|axis| axis_info(&device, axis));
+        let ranges = initial.map(|info| info.map(|(_, range)| range));
         log::info!("the pad's axes, least and most: {ranges:?}");
         // how far each way the left stick has gone, logged as it goes
         // further, for a stick that falls short one way
@@ -473,6 +478,23 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
         } else {
             sticks
         };
+        // The same mapping for EVIOCGABS and subsequent EV_ABS events,
+        // including devices whose neutral position is not zero.
+        let mapped = |code: u16| match sticks {
+            _ if osh_pb => osh_pb_axis(code),
+            Some(map) => map.get(code as usize).copied().flatten().map(|axis| (axis, false)),
+            None if matches!(code, 0 | 1 | 3 | 4) => Some((code as usize, false)),
+            None => None,
+        };
+        {
+            let mut pad = pad.lock().unwrap();
+            for (code, info) in initial.into_iter().enumerate() {
+                if let (Some((axis, inverted)), Some((value, range))) = (mapped(code as u16), info) {
+                    pad.raw_ranges[axis] = Some(range);
+                    pad.raw_axes[axis] = raw_value(value, Some(range), inverted);
+                }
+            }
+        }
         let mut event = [0u8; 24];
         while device.read_exact(&mut event).is_ok() {
             let kind = u16::from_ne_bytes([event[16], event[17]]);
@@ -519,13 +541,9 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                         set_hat_dpad(&mut pad.pressed, code, value);
                     }
                 }
-                (3, Some(sticks)) => {
-                    let mapped = if osh_pb {
-                        osh_pb_axis(code)
-                    } else {
-                        sticks.get(code as usize).copied().flatten().map(|axis| (axis, false))
-                    };
-                    if let Some((axis, inverted)) = mapped {
+                (3, Some(_)) => {
+                    if let Some((axis, inverted)) = mapped(code) {
+                        pad.raw_axes[axis] = raw_value(value, ranges[code as usize], inverted);
                         let value = match ranges[code as usize] {
                             Some((least, most)) => ((2 * value - least - most) as f32 / (most - least) as f32 * STICK) as i32,
                             None => value,
@@ -546,6 +564,7 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                     }
                 }
                 (3, None) if (code as usize) < pad.axes.len() => {
+                    pad.raw_axes[code as usize] = value;
                     pad.axes[code as usize] = match ranges.get(code as usize).copied().flatten() {
                         Some((least, most)) if least >= 0 => {
                             let along = (2 * value - least - most) as f32 / (most - least) as f32;
@@ -557,6 +576,8 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                 _ => {}
             }
         }
+        // A disconnected evdev pad can no longer supply either stick.
+        pad.lock().unwrap().raw_ranges = [None; 8];
     });
 }
 
@@ -702,7 +723,7 @@ pub fn read_touch(path: String, bottom: bool, pad: Arc<Mutex<Pad>>) {
             log::error!("could not open {path}");
             return;
         };
-        let ranges = [axis_range(&device, MT_X as usize), axis_range(&device, MT_Y as usize)];
+        let ranges = [MT_X, MT_Y].map(|axis| axis_info(&device, axis as usize).map(|(_, range)| range));
         // each slot's finger, whether it is down and where on the device
         let mut down = [false; 10];
         let mut at = [(0i32, 0i32); 10];
@@ -864,12 +885,19 @@ fn sticks_in_order(has: [bool; 6]) -> [Option<usize>; 6] {
     sticks
 }
 
-/// an axis's least and most, as the device gives them.
-fn axis_range(device: &std::fs::File, axis: usize) -> Option<(i32, i32)> {
+fn raw_value(value: i32, range: Option<(i32, i32)>, inverted: bool) -> i32 {
+    match (inverted, range) {
+        (true, Some((min, max))) => (i64::from(min) + i64::from(max) - i64::from(value)).clamp(min.into(), max.into()) as i32,
+        _ => value,
+    }
+}
+
+/// Current value and limits, read together before the first motion.
+fn axis_info(device: &std::fs::File, axis: usize) -> Option<(i32, (i32, i32))> {
     let mut info = [0i32; 6];
     // SAFETY: EVIOCGABS fills the six numbers of the axis's input_absinfo
     let read = unsafe { libc::ioctl(device.as_raw_fd(), (0x8018_4540 + axis) as _, info.as_mut_ptr()) };
-    (read >= 0 && info[2] > info[1]).then_some((info[1], info[2]))
+    (read >= 0 && info[2] > info[1]).then_some((info[0], (info[1], info[2])))
 }
 
 /// ZAKURO_KEYS=tick:KEY+KEY,... holds the handheld's keys by name from each
@@ -928,6 +956,67 @@ fn reached(reach: &mut [f32; 4], axis: usize, along: f32) -> f32 {
     along / reach[side]
 }
 
+pub fn scale_axis(cal: AxisCalibration, raw: i32) -> f32 {
+    let mid = cal.center as f32;
+    let span = (if (raw as f32) < mid { mid - cal.low as f32 } else { cal.high as f32 - mid }) * 0.97;
+    if span <= 0.0 { return 0.0; }
+    ((raw as f32 - mid) / span).clamp(-1.0, 1.0)
+}
+
+pub const STICK_AXES: [usize; 2] = [0, 3];
+
+pub fn stick_ranges(ranges: &[Option<(i32, i32)>; 8], which: usize) -> Option<[(i32, i32); 2]> {
+    let i = STICK_AXES[which];
+    Some([ranges[i]?, ranges[i + 1]?])
+}
+
+// All consumers of a pad sample run on the frontend thread. Remember which
+// pairs were actually scaled, so a stale TOML entry cannot enable radial input.
+thread_local! {
+    static APPLIED: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
+    static HELD_CAL: [AtomicU8; 2] = const { [const { AtomicU8::new(0) }; 2] };
+}
+
+pub fn apply_calibration(axes: &mut [i32; 8], raw_axes: &[i32; 8], raw_ranges: &[Option<(i32, i32)>; 8], settings: &Settings) {
+    let mut applied = [false; 2];
+    for (which, i) in STICK_AXES.into_iter().enumerate() {
+        if let Some(cal) = settings.calibration(which).filter(|cal| {
+            stick_ranges(raw_ranges, which).is_some_and(|[x, y]| cal.matches_hw(x, y))
+        }) {
+            axes[i] = (scale_axis(cal.x, raw_axes[i]) * STICK) as i32;
+            axes[i + 1] = (scale_axis(cal.y, raw_axes[i + 1]) * STICK) as i32;
+            applied[which] = true;
+        }
+        if !applied[which] || !matches!(roles(settings)[which], Role::Circle) {
+            HELD_CAL.with(|held| held[which].store(0, Relaxed));
+        }
+    }
+    APPLIED.set(applied);
+}
+
+/// Rescale the remaining travel continuously. Only the Circle Pad consumes
+/// hold frames, once per controls sample, never while deriving stick keys.
+pub(crate) fn radial(nx: f32, ny: f32, dead_pct: u32, hold: Option<&AtomicU8>) -> (f32, f32) {
+    let dead = dead_pct.min(90) as f32 / 100.0;
+    let mag = nx.hypot(ny);
+    if mag <= dead {
+        if let Some(hold) = hold { hold.store(0, Relaxed); }
+        return (0.0, 0.0);
+    }
+    let mut norm = ((mag - dead) / (1.0 - dead).max(0.05)).clamp(0.0, 1.0);
+    if let Some(hold) = hold {
+        if norm >= 0.96 {
+            hold.store(6, Relaxed);
+        } else if norm >= 0.72 && hold.load(Relaxed) > 0 {
+            hold.fetch_sub(1, Relaxed);
+            norm = 1.0;
+        } else {
+            hold.store(0, Relaxed);
+        }
+    }
+    (nx / mag * norm, ny / mag * norm)
+}
+
 /// a stick's position from -1 to 1, nothing inside its dead zone.
 fn along(value: i32, dead: i32) -> f32 {
     if value.abs() < dead { 0.0 } else { (value as f32 / STICK).clamp(-1.0, 1.0) }
@@ -936,15 +1025,28 @@ fn along(value: i32, dead: i32) -> f32 {
 /// a stick's axes, the left one's 0 and the right one's 1, turned as the
 /// controls say, and its dead zone.
 fn axes_of(axes: &[i32; 8], settings: &Settings, which: usize) -> ((i32, i32), i32) {
-    let (x, y, invert, dead) = if which == 0 { (axes[0], axes[1], settings.left_invert, settings.left_dead_zone) } else { (axes[3], axes[4], settings.right_invert, settings.right_dead_zone) };
+    let i = STICK_AXES[which];
+    let (x, y) = (axes[i], axes[i + 1]);
+    let invert = if which == 0 { settings.left_invert } else { settings.right_invert };
+    let dead = settings.dead_zone(which);
     let turned = |value: i32, turn: bool| if turn { value.saturating_neg() } else { value };
     ((turned(x, matches!(invert, Invert::X | Invert::Both)), turned(y, matches!(invert, Invert::Y | Invert::Both))), dead.min(90) as i32 * STICK as i32 / 100)
 }
 
 /// a stick's position, across and down from -1 to 1.
 pub fn position(axes: &[i32; 8], settings: &Settings, which: usize) -> (f32, f32) {
+    stick_position(axes, settings, which, false)
+}
+
+fn stick_position(axes: &[i32; 8], settings: &Settings, which: usize, circle_pad: bool) -> (f32, f32) {
     let ((x, y), dead) = axes_of(axes, settings, which);
-    (along(x, dead), along(y, dead))
+    if APPLIED.get()[which] && settings.calibration(which).is_some() {
+        HELD_CAL.with(|held| radial(x as f32 / STICK, y as f32 / STICK, settings.dead_zone(which), circle_pad.then_some(&held[which])))
+    } else if circle_pad && which == 0 && RADIAL.load(Relaxed) {
+        circle(x, y, dead)
+    } else {
+        (along(x, dead), along(y, dead))
+    }
 }
 
 /// the sticks pushed past halfway, as keys among those held; one held stays
@@ -1027,12 +1129,7 @@ pub fn controls(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings, mappi
     for (which, role) in roles(settings).into_iter().enumerate() {
         match role {
             Role::Circle => {
-                let (x, y) = if which == 0 && RADIAL.load(std::sync::atomic::Ordering::Relaxed) {
-                    let ((x, y), dead) = axes_of(axes, settings, 0);
-                    circle(x, y, dead)
-                } else {
-                    position(axes, settings, which)
-                };
+                let (x, y) = stick_position(axes, settings, which, true);
                 circled = (circled.0 + x, circled.1 - y);
             }
             Role::Dpad => {
@@ -1362,6 +1459,126 @@ impl Hotkeys {
 mod tests {
     use super::{exit_combo, osh_pb_axis, osh_pb_button, osh_pb_pad, pad_among, reached, set_hat_dpad, sticks_in_order, A, B, DOWN, FN, L1, L2, L3, LEFT, RIGHT, R1, R2, R3, SELECT, START, UP, X, Y};
     use std::collections::HashSet;
+
+    #[test]
+    fn stick_travel_is_asymmetric_with_a_three_percent_margin() {
+        use super::{raw_value, scale_axis, AxisCalibration};
+        let axis = AxisCalibration { min: -1800, max: 1800, center: 120, low: -1400, high: 1700 };
+        assert!(axis.axis_ok());
+        assert_eq!(scale_axis(axis, 120), 0.0);
+        assert_eq!(scale_axis(axis, -1400), -1.0);
+        assert_eq!(scale_axis(axis, 1700), 1.0);
+        assert_eq!(scale_axis(axis, -1355), -1.0);
+        assert_eq!(scale_axis(axis, 1653), 1.0);
+        assert!((scale_axis(axis, -640) + 0.5 / 0.97).abs() < 1e-6);
+        assert!((scale_axis(axis, 910) - 0.5 / 0.97).abs() < 1e-6);
+        assert_eq!(scale_axis(AxisCalibration { low: 120, ..axis }, -10), 0.0);
+        assert_eq!(raw_value(128, Some((0, 255)), true), 127);
+        assert_eq!(raw_value(-100, Some((-128, 127)), true), 99);
+        assert_eq!(raw_value(128, Some((0, 255)), false), 128);
+    }
+
+    #[test]
+    fn calibration_requires_matching_hardware_on_both_axes_of_each_stick() {
+        use super::{apply_calibration, position, AxisCalibration, Settings};
+        use crate::settings::StickCalibration;
+        let x = AxisCalibration { min: 0, max: 255, center: 130, low: 10, high: 245 };
+        let y = AxisCalibration { min: -100, max: 100, center: 5, low: -95, high: 88 };
+        let cal = Some(StickCalibration { x, y });
+        let settings = Settings { left_cal: cal, right_cal: cal, ..Settings::default() };
+        let raw = [130, -95, 0, 245, 5, 0, 0, 0];
+        let mut ranges = [Some((0, 255)), Some((-100, 100)), None, Some((0, 255)), Some((-100, 100)), None, None, None];
+        let legacy = [900, 150, 5, 800, 145, 6, 7, 8];
+        let mut axes = legacy;
+        apply_calibration(&mut axes, &raw, &ranges, &settings);
+        assert_eq!(axes, [0, -1800, 5, 1800, 0, 6, 7, 8]);
+        ranges[1] = Some((-99, 100));
+        axes = legacy;
+        apply_calibration(&mut axes, &raw, &ranges, &settings);
+        assert_eq!(axes, [900, 150, 5, 1800, 0, 6, 7, 8]);
+        assert_eq!(position(&axes, &settings, 0), (0.5, 0.0));
+        ranges[3] = None;
+        axes = legacy;
+        apply_calibration(&mut axes, &raw, &ranges, &settings);
+        assert_eq!(axes, legacy);
+        assert_eq!(settings.left_cal, cal);
+    }
+
+    #[test]
+    fn radial_dead_zone_is_continuous_and_preserves_the_angle() {
+        use super::radial;
+        assert_eq!(radial(0.07, 0.07, 11, None), (0.0, 0.0));
+        assert_eq!(radial(0.11, 0.0, 11, None), (0.0, 0.0));
+        assert_eq!(radial(0.0, 0.0, 0, None), (0.0, 0.0));
+        let (x, y) = radial(0.111, 0.0, 11, None);
+        assert!(x > 0.0 && x < 0.002 && y == 0.0);
+        let (x, y) = radial(0.5, 0.05, 11, None);
+        assert!(y > 0.0 && (x / y - 10.0).abs() < 1e-5);
+        let (x, y) = radial(0.9, -0.9, 11, None);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-6 && x == -y);
+    }
+
+    #[test]
+    fn circle_holds_six_diagonal_dips_and_releases_below_the_floor() {
+        let hold = super::AtomicU8::new(0);
+        let magnitude = |x, y| {
+            let (x, y) = super::radial(x, y, 0, Some(&hold));
+            x.hypot(y)
+        };
+        assert_eq!(magnitude(0.96, 0.0), 0.96);
+        for _ in 0..6 {
+            assert!((magnitude(0.6, 0.6) - 1.0).abs() < 1e-6);
+        }
+        assert!(magnitude(0.6, 0.6) < 0.86);
+        magnitude(1.0, 0.0);
+        assert_eq!(magnitude(0.72, 0.0), 1.0);
+        assert_eq!(magnitude(0.719, 0.0), 0.719);
+        assert_eq!(magnitude(0.8, 0.0), 0.8);
+        magnitude(1.0, 0.0);
+        assert_eq!(magnitude(0.0, 0.0), 0.0);
+        assert_eq!(magnitude(0.8, 0.0), 0.8);
+    }
+
+    #[test]
+    fn calibrated_circle_inverts_y_once_and_other_roles_stay_proportional() {
+        use super::{apply_calibration, c_stick, controls, position, AxisCalibration, Invert, RightStick, Settings, Stick};
+        use crate::settings::StickCalibration;
+        let axis = AxisCalibration { min: -100, max: 100, center: 0, low: -100, high: 100 };
+        let cal = Some(StickCalibration { x: axis, y: axis });
+        let mut settings = Settings { left_cal: cal, right_cal: cal, left_stick: Stick::CirclePad, right_stick: RightStick::CStick, ..Settings::default() };
+        let mut axes = [0; 8];
+        let (keys, map) = (HashSet::new(), Default::default());
+        apply_calibration(&mut axes, &[70, -70, 0, 70, -70, 0, 0, 0], &[Some((-100, 100)); 8], &settings);
+        let (_, x, y) = controls(&keys, &axes, &settings, &map);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-6 && x == y);
+        axes = [1200, -900, 0, 1200, -900, 0, 0, 0];
+        let (cx, cy) = c_stick(&keys, &axes, &settings, &map);
+        assert!(cx.hypot(cy) < 0.83);
+        assert_eq!(position(&axes, &settings, 0), (cx, -cy));
+        settings.left_invert = Invert::Y;
+        let (_, x, y) = controls(&keys, &axes, &settings, &map);
+        assert!(x > 0.0 && y < 0.0 && (x.hypot(y) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_left_edge_hold_does_not_boost_the_right_circle_pad_or_stick_keys() {
+        use super::{apply_calibration, controls, stick_keys, AxisCalibration, RightStick, Settings, Stick, LEFT_STICK};
+        let axis = AxisCalibration { min: -100, max: 100, center: 0, low: -100, high: 100 };
+        let cal = Some(crate::settings::StickCalibration { x: axis, y: axis });
+        let settings = Settings { left_cal: cal, right_cal: cal, left_stick: Stick::CirclePad, right_stick: RightStick::CirclePad, ..Settings::default() };
+        let (mut axes, keys, map) = ([0; 8], HashSet::new(), Default::default());
+        let mut read = |x, y, right| {
+            apply_calibration(&mut axes, &[x, y, 0, right, 0, 0, 0, 0], &[Some((-100, 100)); 8], &settings);
+            let mut virtual_keys = HashSet::new();
+            stick_keys(&mut virtual_keys, &keys, &axes, &settings);
+            (controls(&keys, &axes, &settings, &map), virtual_keys)
+        };
+        assert_eq!(read(100, 0, 0).0.1, 1.0);
+        let ((_, x, y), virtual_keys) = read(44, 65, 0);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-6 && !virtual_keys.contains(&LEFT_STICK[3]));
+        let ((_, x, _), _) = read(0, 0, 80);
+        assert!(x > 0.79 && x < 0.82);
+    }
 
     #[test]
     fn a_trimui_pad_is_found_under_spruceos() {
