@@ -1309,14 +1309,16 @@ pub fn run(system: &mut System, font: &Font, settings: Settings, settings_path: 
     let (mut redraw, mut drawn) = (true, Instant::now());
     let mut overlay = None;
     while !app.leaves && !input::QUIT.load(std::sync::atomic::Ordering::Relaxed) {
-        let (mut keys, mut axes, raw_axes, raw_ranges, fingers, second_touch) = {
+        let (mut keys, mut axes, mut raw_axes, raw_ranges, stick_samples, fingers, second_touch) = {
             let mut pad = pad.lock().unwrap();
             let keys: HashSet<u16> = pad.keys.union(&pad.pressed).copied().collect();
             let fingers: Vec<(i32, f32, f32)> = pad.fingers.iter().chain(&pad.lifted).copied().collect();
+            let stick_samples = std::mem::take(&mut pad.stick_samples);
             pad.pressed.clear();
             pad.lifted.clear();
-            (keys, pad.axes, pad.raw_axes, pad.raw_ranges, fingers, pad.second_touch)
+            (keys, pad.axes, pad.raw_axes, pad.raw_ranges, stick_samples, fingers, pad.second_touch)
         };
+        input::filter_sticks(&mut axes, &mut raw_axes, &raw_ranges, &stick_samples, &app.settings);
         input::apply_calibration(&mut axes, &raw_axes, &raw_ranges, &app.settings);
         redraw |= app.menu.set_stick_raw(raw_axes, raw_ranges);
         if !app.menu.calibrating() {

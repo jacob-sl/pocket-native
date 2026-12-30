@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use zakuro_core::services::hid::PadState;
 
-use crate::settings::{AxisCalibration, Buttons, Dpad, Invert, Key, RightStick, Settings, Speed, Stick};
+use crate::settings::{AxisCalibration, Buttons, Dpad, Invert, Key, RightStick, Settings, Speed, Stick, StickFilter};
 
 pub const A: u16 = 305;
 pub const B: u16 = 304;
@@ -269,6 +269,8 @@ pub struct Pad {
     /// Logical axes in evdev units, before session reach or user settings.
     pub raw_axes: [i32; 8],
     pub raw_ranges: [Option<(i32, i32)>; 8],
+    /// Raw stick (timestamp, x, y) snapshots pushed on SYN_REPORT since last frame.
+    pub stick_samples: [Vec<(Instant, i32, i32)>; 2],
     /// the fingers on the screen, each's id and where it is in the layout's
     /// size, from a handheld's touch screen, and those lifted since the
     /// frontend last looked, which it takes as down once.
@@ -495,6 +497,7 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                 }
             }
         }
+        let mut stick_dirty = [false; 2];
         let mut event = [0u8; 24];
         while device.read_exact(&mut event).is_ok() {
             let kind = u16::from_ne_bytes([event[16], event[17]]);
@@ -541,9 +544,29 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                         set_hat_dpad(&mut pad.pressed, code, value);
                     }
                 }
+                (0, _) if code == 0 => {
+                    let now = Instant::now();
+                    for which in 0..2 {
+                        if stick_dirty[which] {
+                            stick_dirty[which] = false;
+                            let base = STICK_AXES[which];
+                            let (rx, ry) = (pad.raw_axes[base], pad.raw_axes[base + 1]);
+                            let q = &mut pad.stick_samples[which];
+                            if q.len() >= 32 {
+                                q.remove(0);
+                            }
+                            q.push((now, rx, ry));
+                        }
+                    }
+                }
                 (3, Some(_)) => {
                     if let Some((axis, inverted)) = mapped(code) {
                         pad.raw_axes[axis] = raw_value(value, ranges[code as usize], inverted);
+                        if matches!(axis, 0 | 1) {
+                            stick_dirty[0] = true;
+                        } else if matches!(axis, 3 | 4) {
+                            stick_dirty[1] = true;
+                        }
                         let value = match ranges[code as usize] {
                             Some((least, most)) => ((2 * value - least - most) as f32 / (most - least) as f32 * STICK) as i32,
                             None => value,
@@ -565,6 +588,11 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                 }
                 (3, None) if (code as usize) < pad.axes.len() => {
                     pad.raw_axes[code as usize] = value;
+                    if matches!(code, 0 | 1) {
+                        stick_dirty[0] = true;
+                    } else if matches!(code, 3 | 4) {
+                        stick_dirty[1] = true;
+                    }
                     pad.axes[code as usize] = match ranges.get(code as usize).copied().flatten() {
                         Some((least, most)) if least >= 0 => {
                             let along = (2 * value - least - most) as f32 / (most - least) as f32;
@@ -965,6 +993,232 @@ pub fn scale_axis(cal: AxisCalibration, raw: i32) -> f32 {
 
 pub const STICK_AXES: [usize; 2] = [0, 3];
 
+// Tiny-MLP (9 -> 16 tanh -> 1 sigmoid, 177 weights) trained on exploration
+// trajectories with physical unilateral RC crosstalk Y_meas = (1-a)*Y + a*X.
+const MLP_W1: [[f32; 16]; 9] = [
+    [-0.03266, 0.10247, 1.35660, 3.37433, 0.34528, 0.38154, -0.50352, 0.50516, -0.33063, 1.04655, 1.57706, 1.21430, 0.08588, 0.02977, -2.28167, 0.19842],
+    [1.52624, 0.15498, -1.34562, -2.83879, 0.70854, -0.67462, -0.57364, 1.57518, 2.18868, 0.97769, 0.00276, 0.57812, 0.97992, -2.00484, 2.85180, 0.87583],
+    [1.56405, 0.15701, -0.33320, -0.57961, -0.08542, 0.77091, 0.10178, -1.73781, 0.13528, -0.38500, -1.20321, 0.85547, 0.93603, -1.54688, 0.82646, -0.41935],
+    [0.50222, -0.22678, -0.54487, -0.86820, 0.14849, -0.65823, -0.24389, 2.04660, 0.60975, 0.30172, 1.10991, 0.05471, 0.26996, -0.67745, 1.36399, 0.22830],
+    [0.47860, -0.99700, 1.91276, 0.81249, -0.25072, -2.48385, -0.21686, -1.62067, 0.60381, -0.19822, -0.01149, -2.77954, 0.15918, 1.09785, 0.91724, -1.22346],
+    [-0.07467, -0.52091, -5.11664, -0.99432, 0.06766, -0.56515, 0.32615, -0.19751, -0.73150, -0.83236, 0.63766, 3.09088, -0.01171, -0.18401, -2.33832, -0.98102],
+    [-0.13289, 0.33628, -0.68904, 0.04069, 0.72741, -0.01096, 0.28122, -0.16534, -0.15760, -0.23106, 0.02442, 0.68528, -0.00846, 0.27033, -0.07416, 0.39908],
+    [0.58545, -0.83231, -6.54873, -2.17733, 0.43027, 0.22482, 0.91134, -0.02579, -0.57035, -0.69266, 2.01656, 4.73930, 0.86552, 0.36231, -3.83898, -1.06216],
+    [0.36469, 0.10271, 0.57962, -0.41541, 0.81105, 0.24496, 0.15306, -0.27601, 0.38668, 0.12250, 0.62044, -0.15244, -0.14214, 0.30309, 0.14217, 1.03062]
+];
+const MLP_B1: [f32; 16] = [0.54511, -0.58749, -0.44356, -1.11755, 0.81955, -0.38670, 0.74383, -0.51927, 0.19005, -0.46237, -0.15585, 0.29863, 0.50652, 0.42160, -0.57263, -0.98764];
+const MLP_W2: [f32; 16] = [1.09256, -1.02858, 2.52706, 1.84726, 1.39813, -1.13106, 1.05625, -0.88387, 0.84616, -0.80216, 0.59552, -1.46204, 0.86106, 1.23878, 1.53379, -1.26235];
+const MLP_B2: f32 = 0.65590;
+
+#[derive(Clone)]
+struct StickNoiseFilter {
+    mode: StickFilter,
+    win: std::collections::VecDeque<(Instant, f32, f32)>,
+    prev_raw: Option<(Instant, f32, f32)>,
+    prev_dy: f32,
+    last_step: Option<(Instant, f32)>,
+    last_chatter: Option<Instant>,
+    center_since: Option<Instant>,
+    y_est: f32,
+    initialized: bool,
+    mlp_win: std::collections::VecDeque<f32>,
+    mlp_prev_y: f32,
+    mlp_prev2_y: f32,
+    mlp_prev_x: f32,
+    mlp_last_tick: Option<Instant>,
+}
+
+impl StickNoiseFilter {
+    fn new() -> Self {
+        Self {
+            mode: StickFilter::Off,
+            win: std::collections::VecDeque::with_capacity(24),
+            prev_raw: None,
+            prev_dy: 0.0,
+            last_step: None,
+            last_chatter: None,
+            center_since: None,
+            y_est: 0.0,
+            initialized: false,
+            mlp_win: std::collections::VecDeque::with_capacity(10),
+            mlp_prev_y: 0.0,
+            mlp_prev2_y: 0.0,
+            mlp_prev_x: 0.0,
+            mlp_last_tick: None,
+        }
+    }
+
+    fn reset(&mut self, mode: StickFilter) {
+        self.mode = mode;
+        self.win.clear();
+        self.prev_raw = None;
+        self.prev_dy = 0.0;
+        self.last_step = None;
+        self.last_chatter = None;
+        self.center_since = None;
+        self.y_est = 0.0;
+        self.initialized = false;
+        self.mlp_win.clear();
+        self.mlp_last_tick = None;
+    }
+
+    fn step(&mut self, mode: StickFilter, now: Instant, x: f32, y: f32, is_frame_tick: bool) -> f32 {
+        if self.mode != mode {
+            self.reset(mode);
+        }
+        if mode == StickFilter::Off {
+            return y;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.y_est = y;
+            self.prev_raw = Some((now, x, y));
+            self.mlp_prev_y = y;
+            self.mlp_prev2_y = y;
+            self.mlp_prev_x = x;
+            self.mlp_win.push_back((y - x).abs());
+            self.mlp_last_tick = Some(now);
+            self.win.push_back((now, x, y));
+            return y;
+        }
+
+        let at_center = x.abs() < 160.0 && y.abs() < 160.0;
+        if at_center {
+            if self.center_since.is_none() {
+                self.center_since = Some(now);
+            }
+        } else {
+            self.center_since = None;
+        }
+        let center_ready = at_center
+            && self.center_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(32));
+
+        match mode {
+            StickFilter::Off => y,
+            StickFilter::Smooth | StickFilter::Strong => {
+                let (window_ms, active_ms, ema_toward, ema_away) = match mode {
+                    StickFilter::Smooth => (110u64, 140u64, 0.42f32, 0.68f32),
+                    _ => (150u64, 180u64, 0.35f32, 0.60f32),
+                };
+                if let Some((pt, _px, py)) = self.prev_raw {
+                    let dt_ms = now.saturating_duration_since(pt).as_secs_f32() * 1000.0;
+                    let dy = y - py;
+                    if dy.abs() >= 50.0 {
+                        let accel = (dy - self.prev_dy).abs();
+                        let toward = dy * (x - py) > 0.0 && (y - x).abs() < (py - x).abs();
+                        let sharp = toward && dy.abs() >= 220.0 && accel >= 200.0;
+                        let zigzag = self.last_step.is_some_and(|(lt, ldy)| {
+                            now.saturating_duration_since(lt) <= Duration::from_millis(60)
+                                && dy * ldy < 0.0
+                                && dy.abs().min(ldy.abs()) >= 110.0
+                        });
+                        if sharp || zigzag {
+                            self.last_chatter = Some(now);
+                        }
+                        self.last_step = Some((now, dy));
+                    }
+                    self.prev_dy = if dt_ms <= 45.0 { dy } else { 0.0 };
+                }
+                self.prev_raw = Some((now, x, y));
+
+                self.win.push_back((now, x, y));
+                let window = Duration::from_millis(window_ms);
+                while self.win.len() > 1
+                    && self.win.front().is_some_and(|(t, _, _)| now.saturating_duration_since(*t) > window)
+                {
+                    self.win.pop_front();
+                }
+
+                if center_ready {
+                    self.win.clear();
+                    self.win.push_back((now, x, y));
+                    self.last_chatter = None;
+                    self.y_est = y;
+                    return y;
+                }
+
+                let target = if self.last_chatter.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(active_ms)) {
+                    let mut best_y = y;
+                    let mut best_d = (y - x).abs();
+                    for &(_, xk, yk) in &self.win {
+                        let d = (yk - xk).abs();
+                        if d > best_d {
+                            best_d = d;
+                            best_y = yk;
+                        }
+                    }
+                    best_y
+                } else {
+                    y
+                };
+
+                if is_frame_tick {
+                    let a = if (target - x).abs() >= (self.y_est - x).abs() { ema_away } else { ema_toward };
+                    self.y_est = (1.0 - a) * self.y_est + a * target;
+                }
+                self.y_est
+            }
+            StickFilter::AdaptiveMl => {
+                if center_ready {
+                    self.mlp_win.clear();
+                    self.mlp_win.push_back((y - x).abs());
+                    self.mlp_prev2_y = y;
+                    self.mlp_prev_y = y;
+                    self.mlp_prev_x = x;
+                    self.y_est = y;
+                    self.mlp_last_tick = Some(now);
+                    return y;
+                }
+                if !is_frame_tick
+                    && self.mlp_last_tick.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(12))
+                {
+                    return self.y_est;
+                }
+                self.mlp_last_tick = Some(now);
+                let py = self.mlp_prev_y;
+                let ppy = self.mlp_prev2_y;
+                let px = self.mlp_prev_x;
+                let dy = y - py;
+                let pdy = py - ppy;
+                let dx = x - px;
+                let d_now = (y - x).abs();
+                let d_prev = (py - x).abs();
+                self.mlp_win.push_back(d_now);
+                while self.mlp_win.len() > 8 {
+                    self.mlp_win.pop_front();
+                }
+                let max_d = self.mlp_win.iter().copied().fold(d_now, f32::max);
+                let feats = [
+                    (y - x) / 1800.0,
+                    dy / 1800.0,
+                    pdy / 1800.0,
+                    (dy - pdy) / 1800.0,
+                    (d_now - d_prev) / 1800.0,
+                    (max_d - d_now) / 1800.0,
+                    if dy * pdy < 0.0 && dy.abs().min(pdy.abs()) > 100.0 { 1.0 } else { 0.0 },
+                    dx.abs() / 1800.0,
+                    if at_center { 1.0 } else { 0.0 },
+                ];
+                let mut z = MLP_B2;
+                for j in 0..16 {
+                    let mut s = MLP_B1[j];
+                    for i in 0..9 {
+                        s += feats[i] * MLP_W1[i][j];
+                    }
+                    z += s.tanh() * MLP_W2[j];
+                }
+                let g = 1.0 / (1.0 + (-z.clamp(-15.0, 15.0)).exp());
+                let k = (g * g * g * g).min(0.55);
+                self.y_est = (1.0 - k) * self.y_est + k * y;
+                self.mlp_prev2_y = py;
+                self.mlp_prev_y = y;
+                self.mlp_prev_x = x;
+                self.y_est
+            }
+        }
+    }
+}
+
 pub fn stick_ranges(ranges: &[Option<(i32, i32)>; 8], which: usize) -> Option<[(i32, i32); 2]> {
     let i = STICK_AXES[which];
     Some([ranges[i]?, ranges[i + 1]?])
@@ -975,6 +1229,52 @@ pub fn stick_ranges(ranges: &[Option<(i32, i32)>; 8], which: usize) -> Option<[(
 thread_local! {
     static APPLIED: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
     static HELD_CAL: [AtomicU8; 2] = const { [const { AtomicU8::new(0) }; 2] };
+    static NOISE_FILTERS: std::cell::RefCell<[StickNoiseFilter; 2]> = std::cell::RefCell::new([StickNoiseFilter::new(), StickNoiseFilter::new()]);
+}
+
+/// Apply optional physics-based / ML Y-axis crosstalk filtering at the 60Hz
+/// frontend tick cadence (with evdev burst samples fed first), so wall-clock
+/// timeouts always settle back to center even when evdev stops emitting events.
+pub fn filter_sticks(
+    axes: &mut [i32; 8],
+    raw_axes: &mut [i32; 8],
+    raw_ranges: &[Option<(i32, i32)>; 8],
+    samples: &[Vec<(Instant, i32, i32)>; 2],
+    settings: &Settings,
+) {
+    let now = Instant::now();
+    NOISE_FILTERS.with(|cell| {
+        let mut filters = cell.borrow_mut();
+        for (which, base) in STICK_AXES.into_iter().enumerate() {
+            let mode = settings.noise_filter(which);
+            if mode == StickFilter::Off {
+                if filters[which].mode != StickFilter::Off {
+                    filters[which].reset(StickFilter::Off);
+                }
+                continue;
+            }
+            let Some([(xmin, xmax), (ymin, ymax)]) = stick_ranges(raw_ranges, which) else {
+                continue;
+            };
+            let x_half = ((xmax as f32 - xmin as f32) * 0.5).max(1.0);
+            let y_half = ((ymax as f32 - ymin as f32) * 0.5).max(1.0);
+            let (cx, cy) = match settings.calibration(which) {
+                Some(cal) => (cal.x.center as f32, cal.y.center as f32),
+                None => ((xmin as f32 + xmax as f32) * 0.5, (ymin as f32 + ymax as f32) * 0.5),
+            };
+            let to_norm_x = |v: i32| (v as f32 - cx) / x_half * 1800.0;
+            let to_norm_y = |v: i32| (v as f32 - cy) / y_half * 1800.0;
+            let f = &mut filters[which];
+            for &(ts, sx, sy) in &samples[which] {
+                f.step(mode, ts, to_norm_x(sx), to_norm_y(sy), false);
+            }
+            let y_norm = f.step(mode, now, to_norm_x(raw_axes[base]), to_norm_y(raw_axes[base + 1]), true);
+            let y_raw = (cy + y_norm / 1800.0 * y_half).round().clamp(ymin as f32, ymax as f32) as i32;
+            raw_axes[base + 1] = y_raw;
+            axes[base + 1] = ((2.0 * y_raw as f32 - ymin as f32 - ymax as f32) / (ymax as f32 - ymin as f32) * STICK)
+                .clamp(-STICK, STICK) as i32;
+        }
+    });
 }
 
 pub fn apply_calibration(axes: &mut [i32; 8], raw_axes: &[i32; 8], raw_ranges: &[Option<(i32, i32)>; 8], settings: &Settings) {
@@ -2005,6 +2305,41 @@ mod tests {
 
     /// combos and keys go to the settings' words and back, the menu naming
     /// them by the handheld's buttons.
+    #[test]
+    fn crosstalk_filters_reject_spikes_and_always_return_to_center() {
+        use super::{StickFilter, StickNoiseFilter};
+        use std::time::{Duration, Instant};
+
+        for mode in [StickFilter::Smooth, StickFilter::Strong, StickFilter::AdaptiveMl] {
+            let mut f = StickNoiseFilter::new();
+            let mut t = Instant::now();
+            let step = Duration::from_millis(16);
+            for _ in 0..4 {
+                f.step(mode, t, 950.0, -1700.0, true);
+                t += step;
+            }
+            let spike_out = f.step(mode, t, 950.0, 707.0, true);
+            assert!(spike_out < 0.0, "{mode:?} let Y invert sign on spike: {spike_out}");
+            t += step;
+            let spike_out2 = f.step(mode, t, 950.0, 560.0, true);
+            assert!(spike_out2 < 0.0, "{mode:?} let Y invert sign on 2nd spike: {spike_out2}");
+
+            // Release to center (0, 0) with NO further evdev events, only 60Hz ticks
+            t += step;
+            f.step(mode, t, 0.0, 0.0, false);
+            f.step(mode, t, 0.0, 0.0, true);
+            let mut settled = false;
+            for _ in 0..4 {
+                t += step;
+                if f.step(mode, t, 0.0, 0.0, true).abs() < 1.0 {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "{mode:?} failed to return to center within 64ms!");
+        }
+    }
+
     #[test]
     fn combos_read_back_as_written() {
         assert_eq!(super::combo_words(&[FN, L1]), "FN+L1");

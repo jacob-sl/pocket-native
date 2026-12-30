@@ -11,7 +11,7 @@ use crate::profile::{Profile, Under};
 use crate::Typing;
 use zakuro_core::services::dlp::{Download, Session};
 use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
-use crate::settings::{defaults, Advanced, Aspect, AxisCalibration, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, StickCalibration, Stretch, Widescreen, CRASHED_NOTE};
+use crate::settings::{defaults, Advanced, Aspect, AxisCalibration, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, StickCalibration, Stretch, Widescreen, CRASHED_NOTE, StickFilter};
 
 pub const PANEL: [u8; 3] = [13, 20, 32];
 pub const EDGE: [u8; 3] = [40, 110, 210];
@@ -144,6 +144,7 @@ enum Field {
     /// the left stick's or the right one's.
     Invert(usize),
     DeadZone(usize),
+    NoiseFilter(usize),
     Calibrate(usize),
     /// a cheat on the cheats page, the import, and where the files go while
     /// there are none.
@@ -761,8 +762,8 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
         ],
         Page::Sticks => vec![
             ("Assignment", vec![Field::LeftStick, Field::RightStick, Field::Dpad]),
-            ("Left stick", vec![Field::Invert(0), Field::DeadZone(0), Field::Calibrate(0)]),
-            ("Right stick", vec![Field::Invert(1), Field::DeadZone(1), Field::Calibrate(1)]),
+            ("Left stick", vec![Field::Invert(0), Field::DeadZone(0), Field::NoiseFilter(0), Field::Calibrate(0)]),
+            ("Right stick", vec![Field::Invert(1), Field::DeadZone(1), Field::NoiseFilter(1), Field::Calibrate(1)]),
             back,
         ],
         Page::Shortcuts => vec![("", (0..Shortcut::ALL.len()).map(Field::Shortcut).collect()), ("", vec![Field::Unbind, Field::Back])],
@@ -938,6 +939,16 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             .into(),
         ),
         Field::DeadZone(which) => ("Dead zone", format!("{}%", settings.dead_zone(which))),
+        Field::NoiseFilter(which) => (
+            "Noise filter",
+            match settings.noise_filter(which) {
+                StickFilter::Off => "Off",
+                StickFilter::Smooth => "Smooth",
+                StickFilter::Strong => "Strong",
+                StickFilter::AdaptiveMl => "Adaptive ML",
+            }
+            .into(),
+        ),
         Field::Calibrate(which) => ("Calibrate", if settings.calibration(which).is_some() { "Calibrated" } else { "Default" }.into()),
         Field::ReverseTiltX => ("Reverse tilt X", if settings.reverse_tilt_x { "On" } else { "Off" }.into()),
         Field::ReverseTiltY => ("Reverse tilt Y", if settings.reverse_tilt_y { "On" } else { "Off" }.into()),
@@ -1242,6 +1253,10 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             let dead = if which == 0 { &mut settings.left_dead_zone } else { &mut settings.right_dead_zone };
             *dead = step(&DEAD_ZONES, *dead, by);
         }
+        Field::NoiseFilter(which) => {
+            let slot = if which == 0 { &mut settings.left_noise_filter } else { &mut settings.right_noise_filter };
+            *slot = step(&[StickFilter::Off, StickFilter::Smooth, StickFilter::Strong, StickFilter::AdaptiveMl], *slot, by);
+        }
         Field::ReverseTiltX => settings.reverse_tilt_x = !settings.reverse_tilt_x,
         Field::ReverseTiltY => settings.reverse_tilt_y = !settings.reverse_tilt_y,
         Field::TouchControls => settings.touch_controls = !settings.touch_controls,
@@ -1329,6 +1344,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Invert(_) => "Inverts this stick's axes.",
         Field::Calibrate(_) => "Center and measure full stick travel. Fixes diagonals and drift.",
         Field::DeadZone(_) => "Ignores small stick movement. Raise it if the stick drifts.",
+        Field::NoiseFilter(_) => "Drops Y-axis crosstalk spikes. Smooth, Strong, or Adaptive ML.",
         Field::ReverseTiltX => "Inverts left-right tilt (L2 + right stick, or the Tilt pad).",
         Field::ReverseTiltY => "Inverts up-down tilt (L2 + right stick, or the Tilt pad).",
         Field::TouchControls => "On-screen buttons. Hidden while a gamepad is in use.",

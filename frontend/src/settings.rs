@@ -330,6 +330,16 @@ impl AxisCalibration {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StickFilter {
+    #[default]
+    Off,
+    Smooth,
+    Strong,
+    AdaptiveMl,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickCalibration {
     pub x: AxisCalibration,
@@ -410,6 +420,10 @@ pub struct Settings {
     /// how far each stick goes before it counts, in percent of its travel.
     pub left_dead_zone: u32,
     pub right_dead_zone: u32,
+    #[serde(default)]
+    pub left_noise_filter: StickFilter,
+    #[serde(default)]
+    pub right_noise_filter: StickFilter,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_cal: Option<StickCalibration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -508,6 +522,8 @@ impl Default for Settings {
             right_invert: Invert::Off,
             left_dead_zone: 11,
             right_dead_zone: 11,
+            left_noise_filter: StickFilter::Off,
+            right_noise_filter: StickFilter::Off,
             left_cal: None,
             right_cal: None,
             mapping: BTreeMap::new(),
@@ -546,6 +562,10 @@ impl Settings {
 
     pub fn dead_zone(&self, which: usize) -> u32 {
         if which == 0 { self.left_dead_zone } else { self.right_dead_zone }
+    }
+
+    pub fn noise_filter(&self, which: usize) -> StickFilter {
+        if which == 0 { self.left_noise_filter } else { self.right_noise_filter }
     }
 
     /// the settings as this version keeps them: interpolation up to 30 or
@@ -1312,6 +1332,19 @@ mod tests {
             assert!(!bad.axis_ok());
             assert!(!StickCalibration { x: bad, y }.matches_hw((-100, 100), (0, 255)));
             assert!(!StickCalibration { x, y: bad }.matches_hw((-100, 100), (-100, 100)));
+        }
+    }
+
+    #[test]
+    fn stick_noise_filter_defaults_off_and_round_trips() {
+        assert_eq!(Settings::default().noise_filter(0), StickFilter::Off);
+        assert_eq!(Settings::default().noise_filter(1), StickFilter::Off);
+        for f in [StickFilter::Off, StickFilter::Smooth, StickFilter::Strong, StickFilter::AdaptiveMl] {
+            let s = Settings { left_noise_filter: f, right_noise_filter: StickFilter::Smooth, ..Settings::default() };
+            let text = toml::to_string(&s).unwrap();
+            let back: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(back.noise_filter(0), f);
+            assert_eq!(back.noise_filter(1), StickFilter::Smooth);
         }
     }
 

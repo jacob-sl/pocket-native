@@ -681,14 +681,16 @@ pub fn run(mut args: Vec<String>) {
     loop {
         let began = Instant::now();
         let saving = zakuro_core::services::host_archive::saving(&data);
-        let (mut keys, mut axes, raw_axes, raw_ranges, fingers, second_touch, pad_used, motion) = {
+        let (mut keys, mut axes, mut raw_axes, raw_ranges, stick_samples, fingers, second_touch, pad_used, motion) = {
             let mut pad = pad.lock().unwrap();
             let keys: HashSet<u16> = pad.keys.union(&pad.pressed).copied().collect();
             let fingers: Vec<(i32, f32, f32)> = pad.fingers.iter().chain(&pad.lifted).copied().collect();
+            let stick_samples = std::mem::take(&mut pad.stick_samples);
             pad.pressed.clear();
             pad.lifted.clear();
-            (keys, pad.axes, pad.raw_axes, pad.raw_ranges, fingers, pad.second_touch, pad.pad_used, pad.motion)
+            (keys, pad.axes, pad.raw_axes, pad.raw_ranges, stick_samples, fingers, pad.second_touch, pad.pad_used, pad.motion)
         };
+        input::filter_sticks(&mut axes, &mut raw_axes, &raw_ranges, &stick_samples, &settings);
         input::apply_calibration(&mut axes, &raw_axes, &raw_ranges, &settings);
         if menu.set_stick_raw(raw_axes, raw_ranges) {
             menu_drawn = false;
